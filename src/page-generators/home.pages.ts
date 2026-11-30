@@ -61,6 +61,7 @@ const homeShell = ({
     pageTitle,
     headItems: [
       baseHref ? htmlTag("base").href(baseHref)() : null,
+      extraHeadItems,
       siteKey === "local" || description ? meta.name`description`.content(siteKey === "local" ? previewDescription : description) : null,
       siteKey === "local" ? [
         link.rel`canonical`.href(previewUrl),
@@ -80,7 +81,6 @@ const homeShell = ({
       ),
       link.rel`stylesheet`.href(withPrefix(assetPrefix, "admin/shared/styles.css")),
       style(`:root { ${themeToCssVariables(site.theme)} }`),
-      extraHeadItems,
     ],
     bodyClass: `site-${site.key} theme-${site.themeName}`,
     bodyItems: [
@@ -944,6 +944,12 @@ export const homeQr1Page = ({ assetPrefix = "../" } = {}) =>
 export const homeNotFoundPage = ({ assetPrefix = "./" } = {}) =>
   homeShell({
     baseHref: "/",
+    extraHeadItems: [
+      meta.name`referrer`.content`no-referrer`(),
+      // GitHub Pages serves 404.html for path-style links. Move the bearer token
+      // to a fragment before loading the app, without forwarding query/hash.
+      script.src("/pay-path-alias.js")(),
+    ],
     pageTitle: "3D Local Print",
     heroLede: "",
     assetPrefix,

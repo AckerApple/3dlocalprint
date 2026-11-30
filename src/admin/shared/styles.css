@@ -4008,14 +4008,21 @@ body.site-local > .home-main:not(.home-main-cart) {
   font-weight: 600;
 }
 
+/* Keep the dialog and its scrollable card within the same viewport margins.
+   The card grows with content; only its body scrolls once it reaches the cap. */
+.qr-modal,
+.qr-modal-card {
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
 .qr-modal {
   border: none;
   border-radius: 20px;
   padding: 0;
   max-width: min(720px, 92vw);
   width: 100%;
-  max-height: calc(100dvh - 32px);
-  overflow: hidden;
   box-shadow: 0 30px 80px rgba(18, 20, 25, 0.35);
   background: var(--panel);
   position: fixed;
@@ -4033,8 +4040,6 @@ body.site-local > .home-main:not(.home-main-cart) {
   padding: 22px;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  max-height: calc(100dvh - 32px);
-  overflow: hidden;
   gap: 16px;
 }
 
@@ -4404,10 +4409,6 @@ body.site-local > .home-main:not(.home-main-cart) {
   max-width: min(420px, 92vw);
 }
 
-.orders-status-filter-card {
-  max-height: min(620px, 92vh);
-}
-
 .orders-status-filter-body {
   overflow: auto;
 }
@@ -4440,10 +4441,6 @@ body.site-local > .home-main:not(.home-main-cart) {
 
 .orders-detail-modal {
   max-width: min(920px, 94vw);
-}
-
-.orders-detail-card {
-  max-height: min(92vh, 780px);
 }
 
 .orders-detail-body {
@@ -4976,11 +4973,6 @@ body.site-local > .home-main:not(.home-main-cart) {
   max-width: min(960px, calc(100vw - 32px));
 }
 
-.agreements-create-modal-body {
-  max-height: min(76vh, 760px);
-  overflow: auto;
-}
-
 .agreement-create-form {
   display: grid;
   gap: 18px;
@@ -5402,10 +5394,6 @@ body.site-local > .home-main:not(.home-main-cart) {
 
 .alert-template-modal {
   max-width: min(980px, 96vw);
-}
-
-.alert-template-modal-card {
-  max-height: min(820px, 92vh);
 }
 
 .alert-template-modal-body {

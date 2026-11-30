@@ -34,3 +34,15 @@ Firebase web config is loaded from Vite environment variables, not hardcoded sou
 5. Run `npm run dev`
 
 If env values are missing, the app throws a startup error naming the missing `VITE_FIREBASE_*` key.
+
+### Short checkout URLs
+
+Share the generated `/pay/#<token>` link by default. A direct visit to
+`/pay/<token>` is also supported: GitHub Pages serves the fallback page,
+which redirects in the browser to the existing checkout. This leaves order
+validation, expiry, and revoked links unchanged. The initial path-style
+request includes the token in the URL seen by the host; the generated fragment
+format avoids that. The Pages fallback itself returns HTTP 404, so use the
+generated link for tools that cannot follow JavaScript redirects.
+
+Run `node scripts/test-pay-path-alias.mjs` to check the published artifacts.

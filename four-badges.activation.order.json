@@ -1,0 +1,27 @@
+{
+  "customerName": "",
+  "customerEmail": "",
+  "amountShipping": 0,
+  "cartItems": [
+    {
+      "productId": "custom-name-badges",
+      "badgeName": "Julia",
+      "quantity": 1
+    },
+    {
+      "productId": "custom-name-badges",
+      "badgeName": "Susana",
+      "quantity": 1
+    },
+    {
+      "productId": "custom-name-badges",
+      "badgeName": "Patricia",
+      "quantity": 1
+    },
+    {
+      "productId": "custom-name-badges",
+      "badgeName": "Kristen",
+      "quantity": 1
+    }
+  ]
+}

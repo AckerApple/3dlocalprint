@@ -126,6 +126,24 @@ const productSlugRewritePlugin = {
   },
 };
 
+// Match the published Pages fallback on development and preview servers.
+const checkoutPathAliasPlugin = {
+  name: "checkout-path-alias",
+  configureServer(server) { server.middlewares.use(redirectCheckoutPath); },
+  configurePreviewServer(server) { server.middlewares.use(redirectCheckoutPath); },
+};
+function redirectCheckoutPath(req, res, next) {
+  const [pathname] = String(req.url || "").split("?");
+  const match = /^\/pay\/([A-Za-z0-9_-]{22})\/?$/.exec(pathname);
+  if (!match || !["GET", "HEAD"].includes(req.method)) return next();
+  res.writeHead(302, {
+    Location: `/pay/#${match[1]}`,
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end();
+}
+
 const copyLogoAssets = (outputDir) => {
   const logoSourceDir = resolve(__dirname, "src/assets/logo");
   if (!outputDir || !existsSync(logoSourceDir)) {
@@ -245,7 +263,7 @@ export default defineConfig(({ mode }) => {
   const activeSiteKey = mode === "pet" || siteKey === "pet" ? "pet" : "local";
 
   return {
-  plugins: [taggedJsSourceMapStripPlugin, productSlugRewritePlugin, siteIndexPlugin(activeSiteKey)],
+  plugins: [taggedJsSourceMapStripPlugin, productSlugRewritePlugin, activeSiteKey === "local" && checkoutPathAliasPlugin, siteIndexPlugin(activeSiteKey)],
   base: "./",
   root: "src",
   envDir: "..",

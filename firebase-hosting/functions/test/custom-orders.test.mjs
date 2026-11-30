@@ -91,6 +91,53 @@ for(const extra of [{status:'paid'},{paidAt:new Date().toISOString()},{action:'r
 for(const resource of ['refund','mark-paid-cash','close','delete-test-order','resend-email','update','fulfill']) {response=await call(app.orderIntegrationApi,{body:{orderId:integrationOrderId},query:{resource},auth:integrationAuth});assert.equal(response.code,405);}
 for(const method of ['PUT','PATCH','DELETE']) {response=await call(app.orderIntegrationApi,{method,query:{resource:'orders'},auth:integrationAuth});assert.equal(response.code,405);}
 response=await call(app.markOrderPaidByCash,{body:{orderId:integrationOrderId},auth:integrationAuth});assert.notEqual(response.code,200);assert.equal(records.get('orders/'+integrationOrderId).status,'checkout_created');
+// Edit a separately created, existing order via one owner-issued scoped edit grant.
+const existingForEdit=await call(app.createCustomOrder,{body:{...body,customerName:'Unchanged customer',customerEmail:'unchanged@example.test',amountShipping:100},key:'existing_edit_target_0001'});
+const editId=existingForEdit.data.orderId, editPath='orders/'+editId, editSource=records.get(editPath).checkoutSessionId;
+const editPolicy={...policy,scopes:['catalog:read','orders:edit'],editOrderId:editId,maxOrders:1,maxOrderAmount:2600,maxTotalAmount:2600,maxQuantity:5};
+const editResource={resource:'order-edit'};
+for(const bad of [{editOrderId:undefined},{maxOrders:2},{maxTotalAmount:2700},{allowedModes:['sandbox','live']},{scopes:['orders:edit','orders:create']}]) {
+ const denied=await call(app.manageOrderIntegrations,{body:{...editPolicy,...bad},key:'invalid_edit_grant_0001'});assert.equal(denied.code,400);
+}
+let granted=await call(app.manageOrderIntegrations,{body:{...editPolicy,editOrderId:id},key:'grant_paid_edit_denied_0001'});assert.equal(granted.code,409);
+granted=await call(app.manageOrderIntegrations,{body:editPolicy,key:'grant_valid_qa_edit_0001'});assert.equal(granted.code,200);
+assert.equal(granted.data.integration.editOrderId,editId);assert.equal(granted.data.integration.editOrderVersion,undefined);
+const edGrant=granted.data.integration.id,edAuth='Bearer '+granted.data.token;
+const editRequest={orderId:editId,expectedMode:'sandbox',expectedAmountTotal:2600,cartItems:['Susan','Jamie','Pricilla','Amanda','Sara'].map(badgeName=>({productId:'badge',badgeName,quantity:1}))};
+const editCall=(b,key='edit_exact_order_0001',auth=edAuth)=>call(app.orderIntegrationApi,{body:b,query:editResource,auth,key});
+let inspect=await call(app.orderIntegrationApi,{method:'GET',query:{...editResource,orderId:editId},auth:edAuth});assert.equal(inspect.code,200);assert.equal(inspect.data.canEdit,true);assert.equal(inspect.data.customerEmail,undefined);assert.equal(inspect.data.checkoutUrl,undefined);
+const editBefore=created;
+assert.equal((await editCall(editRequest,'edit_bad_scope_0001',integrationAuth)).code,403);
+assert.equal((await editCall({...editRequest,orderId:integrationOrderId})).code,404);
+assert.equal((await editCall({...editRequest,customerEmail:'different@example.test'})).code,400);
+assert.equal((await editCall({...editRequest,expectedMode:'live'})).code,403);
+assert.equal((await editCall({...editRequest,expectedAmountTotal:2500})).code,409);
+assert.equal((await call(app.orderIntegrationApi,{body:integrationBody,query:{resource:'orders'},auth:edAuth,key:'edit_cannot_create_0001'})).code,403);
+assert.equal(created,editBefore);assert.equal(sessions.get(editSource).status,'open');
+const editRace=await Promise.all([editCall(editRequest),editCall(editRequest,'different_edit_key_0001')]);
+assert.deepEqual(editRace.map(r=>r.code).sort(),[200,409]);
+const edited=editRace.find(r=>r.code===200).data;
+assert.equal(edited.orderId,editId);assert.equal(edited.amountTotal,2600);assert.equal(edited.editUsed,true);assert.equal(edited.paymentStatus,'unpaid');
+assert.match(edited.shortCheckoutUrl,/^https:\/\/3dlocalprint\.com\/pay\/#[-_A-Za-z0-9]{22}$/);
+const savedEdit=records.get(editPath);
+assert.equal(savedEdit.customerEmail,'unchanged@example.test');assert.equal(savedEdit.customerName,'Unchanged customer');assert.equal(savedEdit.amountShipping,100);
+assert.equal(savedEdit.updatedByIntegrationId,edGrant);assert.equal(savedEdit.stripeMode,'sandbox');assert.equal(sessions.get(editSource).status,'expired');
+assert.deepEqual(savedEdit.lineItems.map(x=>x.badgeName),['Susan','Jamie','Pricilla','Amanda','Sara']);
+assert.equal(records.get('order_integrations/'+edGrant).orderCount,1);assert.equal(records.get('order_integrations/'+edGrant).reservedAmount,2600);
+const winnerKey=editRace[0].code===200?'edit_exact_order_0001':'different_edit_key_0001';
+const replay=await editCall(editRequest,winnerKey);assert.equal(replay.code,200);assert.equal(replay.data.shortCheckoutUrl,edited.shortCheckoutUrl);
+assert.equal(created,editBefore+1);assert.equal((await editCall({...editRequest,cartItems:[{productId:'badge',badgeName:'Other',quantity:5}]},winnerKey)).code,409);
+const revokedLink=await call(app.updateCustomOrder,{body:{orderId:editId,action:'revoke_checkout_link'}});assert.equal(revokedLink.code,200);
+const noRenew=await editCall(editRequest,winnerKey);assert.equal(noRenew.code,200);assert.equal(noRenew.data.shortCheckoutUrl,null);assert.equal(created,editBefore+1);
+// Bind to the original checkout; an intervening owner edit invalidates a second grant.
+const staleGrant=await call(app.manageOrderIntegrations,{body:editPolicy,key:'grant_stale_qa_edit_0001'});assert.equal(staleGrant.code,200);
+const ownerEdit=await call(app.updateCustomOrder,{body:{orderId:editId,customerName:'Unchanged customer',customerEmail:'unchanged@example.test',amountShipping:100,stripeMode:'sandbox',cartItems:editRequest.cartItems},key:'intervening_owner_edit_0001'});assert.equal(ownerEdit.code,200);
+assert.equal((await editCall(editRequest,'edit_after_owner_change_0001','Bearer '+staleGrant.data.token)).code,409);
+const blockedGrant=await call(app.manageOrderIntegrations,{body:editPolicy,key:'grant_processing_qa_edit_0001'});assert.equal(blockedGrant.code,200);
+const blockedSession=sessions.get(records.get(editPath).checkoutSessionId);blockedSession.payment_intent={status:'processing'};
+assert.equal((await editCall(editRequest,'edit_while_processing_0001','Bearer '+blockedGrant.data.token)).code,409);
+assert.equal(blockedSession.status,'open');assert.equal(records.get('order_integrations/'+blockedGrant.data.integration.id).orderCount,0);
+console.log('PASS one-order edit grant: keyed replay and concurrency, source version binding, exact price, immutable order/contact/mode/shipping, unpaid/processing protection, audit, and no reopening revoked short links. Fake services only.');
 const readOnly=await issue('integration_readonly_0001',{scopes:['catalog:read']});response=await call(app.orderIntegrationApi,{body:integrationBody,query:{resource:'orders'},auth:'Bearer '+readOnly.token});assert.equal(response.code,403);
 const grant=records.get('order_integrations/'+grantId);grant.expiresAt=new Date(Date.now()-1).toISOString();response=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'catalog'},auth:integrationAuth});assert.equal(response.code,401);grant.expiresAt=new Date(Date.now()+60000).toISOString();
 response=await call(app.manageOrderIntegrations,{body:{action:'revoke',id:grantId}});assert.equal(response.code,200);response=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'catalog'},auth:integrationAuth});assert.equal(response.code,401);
@@ -253,3 +300,10 @@ const oldRestrictedOrder={...body,stripeMode:'sandbox',cartItems:[{productId:'ba
 const lastBudgetOrder=await call(app.orderIntegrationApi,{body:{...wideBody,expectedAmountTotal:17500,cartItems:[{productId:future.id,quantity:35}]},query:{resource:'orders'},auth:wideAuth,key:'wide_remaining_budget_20261116'});assert.equal(lastBudgetOrder.code,200);assert.equal(records.get('order_integrations/'+wideId).reservedAmount,20000);const spentWide=await call(app.orderIntegrationApi,{body:{...wideBody,expectedAmountTotal:500,cartItems:[{productId:future.id,quantity:1}]},query:{resource:'orders'},auth:wideAuth,key:'wide_budget_exhausted_20261116'});assert.equal(spentWide.code,403);assert.equal(spentWide.data.error,'integration_budget_exhausted');
 records.get('order_integrations/'+wideId).revokedAt=new Date().toISOString();const revokedWide=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'catalog'},auth:wideAuth});assert.equal(revokedWide.code,401);records.get('order_integrations/'+wideId).revokedAt='';records.get('order_integrations/'+wideId).expiresAt='2000-01-01T00:00:00Z';const expiredWide=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'catalog'},auth:wideAuth});assert.equal(expiredWide.code,401);
 console.log('PASS new grant policy: explicit all-active/future catalog access, active eligibility, no per-grant unit ceiling with general request ceiling retained, $200 budgets, mode/amount/idempotency/revoke/expiry guards; historical restricted products/four-unit cap unchanged; empty/malformed/contradictory legacy policies denied. Mock services only.');
+
+const linkGrant=await call(app.manageOrderIntegrations,{body:policy,key:'checkout_link_read_grant_20261119'});assert.equal(linkGrant.code,200);const linkAuth='Bearer '+linkGrant.data.token;
+const linkBody={customerName:'',customerEmail:'',stripeMode:'sandbox',expectedAmountTotal:2000,amountShipping:0,cartItems:['A','B','C','D'].map(badgeName=>({productId:'badge',badgeName,quantity:1}))};const linkRequest='checkout_link_order_request_20261119';let linkOrder=await call(app.orderIntegrationApi,{body:linkBody,query:{resource:'orders'},auth:linkAuth,key:linkRequest});assert.equal(linkOrder.code,200);const linkId=linkOrder.data.orderId,linkRecord=records.get('orders/'+linkId),linkProof=linkRecord.checkoutSessionId;const firstParty=`https://3dlocalprint.com/cart.html?orderId=${linkId}#checkout=${linkProof}`;assert.equal(linkOrder.data.customerCheckoutUrl,firstParty);assert.ok(linkOrder.data.checkoutUrl.startsWith('https://checkout.stripe.com/'));const countBeforeEmbedded=created;
+let linkRead=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'orders',orderId:linkId},auth:linkAuth});assert.equal(linkRead.code,200);assert.equal(linkRead.data.customerCheckoutUrl,firstParty);assert.equal(created,countBeforeEmbedded,'own-order read does not create sessions');assert.equal(linkRead.data.customerEmail,undefined);
+let deniedLink=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'orders',orderId:linkId},auth:'Bearer '+scopedToken});assert.equal(deniedLink.code,404);assert.equal(deniedLink.data.customerCheckoutUrl,undefined);
+const embedLink=await call(app.createCheckoutSession,{body:{orderId:linkId,sessionId:linkProof,termsAccepted:true}});assert.equal(embedLink.code,200);const afterEmbedded=created;linkRead=await call(app.orderIntegrationApi,{method:'GET',query:{resource:'orders',orderId:linkId},auth:linkAuth});assert.equal(linkRead.data.customerCheckoutUrl,firstParty,'stable original buyer proof after migration');assert.equal(linkRead.data.checkoutUrl,'');records.get('orders/'+linkId).status='paid';records.get('orders/'+linkId).paidAt='2026-11-19T00:00:00Z';linkOrder=await call(app.orderIntegrationApi,{body:linkBody,query:{resource:'orders'},auth:linkAuth,key:linkRequest});assert.equal(linkOrder.code,200);assert.equal(linkOrder.data.paymentStatus,'paid');assert.equal(linkOrder.data.customerCheckoutUrl,firstParty);assert.equal(created,afterEmbedded,'paid retry cannot open a new payment');
+console.log('PASS scoped own-order response returns canonical first-party plus legacy hosted link, preserves original proof after embedded migration/paid retries, excludes contact/private data and other-grant access, and never creates a session on read. Fake services only.');

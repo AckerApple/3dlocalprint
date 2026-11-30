@@ -37,7 +37,7 @@ export async function resolveCheckoutToken(db: any, token: unknown) {
   return { orderId: link.orderId, sessionId: order.checkoutLinkSessionId || order.checkoutSessionId, order, tokenHash: digest };
 }
 
-export async function manageCheckoutLink(db: any, id: string, action: "get" | "issue" | "revoke", actor: string) {
+export async function manageCheckoutLink(db: any, id: string, action: "get" | "issue" | "revoke", actor: string, scopedIssue?: (tx: any, order: any) => Promise<void>) {
   if (!orderIdValid(id)) return unavailable();
   const ref = db.collection("orders").doc(id);
   const adminRef = db.collection("checkout_link_admin").doc(id);
@@ -52,6 +52,7 @@ export async function manageCheckoutLink(db: any, id: string, action: "get" | "i
       return await db.runTransaction(async (tx: any) => {
         const order = (await tx.get(ref)).data();
         const active = (await tx.get(adminRef)).data();
+        await scopedIssue?.(tx,order);
         if (!order || order.orderType !== "custom_order" || !["live", "sandbox"].includes(order.stripeMode)) return unavailable();
         const live = active && !active.revokedAt && Date.parse(active.expiresAt) > Date.now();
         const result = (value: any) => ({ checkoutUrl: "https://3dlocalprint.com/pay/#" + value.token, customerReference: value.customerReference, expiresAt: value.expiresAt, stripeMode: order.stripeMode });
@@ -65,6 +66,7 @@ export async function manageCheckoutLink(db: any, id: string, action: "get" | "i
           return { revoked: true, legacyLinkUnchanged: true, activePaymentUnchanged: true };
         }
         if (live) return result(active); // Copying again neither rotates nor extends access.
+        if (scopedIssue && active) return unavailable(); // Never renew an expired or revoked link via laptop access.
         if (["closed", "canceled"].includes(order.status)) throw new CheckoutLinkError(409, "Closed orders cannot issue payment links.");
         const [collision, referenceCollision] = await Promise.all([tx.get(linkRef), tx.get(referenceRef)]);
         if (collision.exists || (!order.customerReference && referenceCollision.exists)) throw Error("checkout_link_collision");

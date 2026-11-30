@@ -35,16 +35,19 @@ function dollarsToCents(value: string): number {
 async function mount(){
   const root=rootRef.current;if(!root)return;clearSecret();
   root.innerHTML=`<section class="panel"><a href="../orders/index.html?orderMode=live">← Orders</a><h1>Laptop order access</h1>
-    <p>Permit catalog reads, unpaid-order creation, and reading this integration’s own orders. Refunds, marking paid, fulfillment, deletion, and email are excluded.</p>
+    <p>Permit catalog reads, unpaid-order creation, reading this integration’s own orders, or one edit to a specific unpaid order. Refunds, marking paid, fulfillment, deletion, and email are excluded.</p>
     <details id="grantPanel"><summary>Set up laptop access</summary>
     <form id="grantForm" class="agreement-create-form">
+      <label>Access type<select name="purpose" class="manufacturer-input"><option value="create">Create orders</option><option value="edit">Edit one existing unpaid order</option></select></label>
+      <label id="editTarget" hidden>Order ID<input name="editOrderId" class="manufacturer-input" pattern="custom_[a-f0-9]{32}" maxlength="39" disabled></label>
+      <p id="editNotice" hidden>Allows one edit to the listed order and a short checkout link. Customer details, shipping, and live/test mode stay unchanged.</p>
       <div class="agreement-create-grid">
         <label>Label<input name="label" class="manufacturer-input" required maxlength="80" value="My laptop"></label>
         <label>Expires in minutes<input name="expiresInMinutes" class="manufacturer-input" type="number" min="5" max="43200" value="60" required></label>
         <label>Mode<select name="mode" class="manufacturer-input"><option value="sandbox">Test only</option><option value="live">Live only</option><option value="both">Test and live</option></select></label>
         <label>Maximum per order (USD)<input name="maxOrderAmount" class="manufacturer-input" type="text" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" value="200.00" required></label>
-        <label>Total budget (USD)<input name="maxTotalAmount" class="manufacturer-input" type="text" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" value="200.00" required></label>
-        <label>Maximum orders<input name="maxOrders" class="manufacturer-input" type="number" min="1" max="1000" value="2" required></label>
+        <label id="createBudget">Total budget (USD)<input name="maxTotalAmount" class="manufacturer-input" type="text" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" value="200.00" required></label>
+        <label id="createCount">Maximum orders<input name="maxOrders" class="manufacturer-input" type="number" min="1" max="1000" value="2" required></label>
       </div>
       <p id="productScopeMeaning">Applies to all active products, including products added later. Inactive products cannot be ordered.</p>
       <label><input name="restrictProducts" type="checkbox"> Choose specific products (optional)</label>
@@ -84,6 +87,25 @@ async function mount(){
       ? "Applies only to the selected products while they remain active."
       : "Applies to all active products, including products added later. Inactive products cannot be ordered.";
   });
+  const purpose=form.elements.namedItem("purpose") as HTMLSelectElement;
+  const editOrderId=form.elements.namedItem("editOrderId") as HTMLInputElement;
+  const modeSelect=form.elements.namedItem("mode") as HTMLSelectElement;
+  const both=modeSelect.querySelector<HTMLOptionElement>('option[value="both"]')!;
+  const updatePurpose=()=>{
+    const edit=purpose.value==="edit";
+    for(const id of ["editTarget","editNotice"])root.querySelector<HTMLElement>("#"+id)!.hidden=!edit;
+    for(const id of ["createBudget","createCount"]) {
+      const panel=root.querySelector<HTMLElement>("#"+id)!;panel.hidden=edit;
+      panel.querySelector<HTMLInputElement>("input")!.disabled=edit;
+    }
+    editOrderId.disabled=!edit;editOrderId.required=edit;both.disabled=edit;
+    if(edit&&modeSelect.value==="both")modeSelect.value="sandbox";
+    (form.elements.namedItem("approval") as HTMLInputElement).checked=false;
+  };
+  purpose.addEventListener("change",updatePurpose);
+  const requestedOrder=new URLSearchParams(location.search).get("editOrderId") || "";
+  if(/^custom_[a-f0-9]{32}$/.test(requestedOrder)){purpose.value="edit";editOrderId.value=requestedOrder;panel.open=true;}
+  updatePurpose();
   const products=await loadProducts();for(const product of products.filter(p=>p.active)){const option=document.createElement("option");option.value=product.id;option.textContent=`${product.title} · ${product.id}`;productSelect.append(option);}
   const list=root.querySelector("#grantList")!;
   async function refresh(){
@@ -95,7 +117,7 @@ async function mount(){
         ? "all active products (including future additions)" : selectedPolicy ? `selected products: ${ids.join(", ")}` : "invalid product scope; no product access";
       const itemPolicy=grant.quantityScope === "request_limit" && grant.maxQuantity === undefined ? "standard request limits"
         : grant.quantityScope === undefined && Number.isInteger(grant.maxQuantity) && grant.maxQuantity>=1 && grant.maxQuantity<=100 ? `${grant.maxQuantity} items/order` : "invalid item policy; no order access";
-      text.textContent=`${grant.label} · ${grant.id} · ${grant.allowedModes.join(" / ")} · expires ${grant.expiresAt} · ${grant.revokedAt?"revoked":Date.parse(grant.expiresAt)<=Date.now()?"expired":"active"} · ${grant.orderCount}/${grant.maxOrders} orders · ${grant.reservedAmount}/${grant.maxTotalAmount} cents reserved · ${productScope} · ${itemPolicy} · scopes ${grant.scopes.join(", ")}`;
+      text.textContent=`${grant.label} · ${grant.id} · ${grant.allowedModes.join(" / ")} · expires ${grant.expiresAt} · ${grant.revokedAt?"revoked":Date.parse(grant.expiresAt)<=Date.now()?"expired":"active"} · ${grant.orderCount}/${grant.maxOrders} ${grant.editOrderId?`edits for ${grant.editOrderId}`:"orders"} · ${grant.reservedAmount}/${grant.maxTotalAmount} cents reserved · ${productScope} · ${itemPolicy} · scopes ${grant.scopes.join(", ")}`;
       const revoke=document.createElement("button");revoke.type="button";revoke.className="ghost-button delete-button";revoke.textContent="Revoke";revoke.disabled=Boolean(grant.revokedAt);
       revoke.addEventListener("click",()=>{revoke.disabled=true;void request("POST",{action:"revoke",id:grant.id}).then(()=>{clearSecret();return refresh();}).catch(error=>{status.textContent=error.message;revoke.disabled=false;});});row.append(text,revoke);list.append(row);
     }
@@ -104,13 +126,13 @@ async function mount(){
   let issueKey=crypto.randomUUID();
   form.addEventListener("submit",event=>{event.preventDefault();if(!panel.open||!form.reportValidity())return;
     const submit=form.querySelector<HTMLButtonElement>('button[type="submit"]')!;if(submit.disabled)return;
-    const data=new FormData(form);const mode=String(data.get("mode"));
+    const data=new FormData(form);const mode=String(data.get("mode"));const edit=purpose.value==="edit";
     let maxOrderAmount:number,maxTotalAmount:number;
-    try{maxOrderAmount=dollarsToCents(String(data.get("maxOrderAmount")));maxTotalAmount=dollarsToCents(String(data.get("maxTotalAmount")));if(maxTotalAmount<maxOrderAmount)throw Error("Total budget must be at least the maximum per order.");}
+    try{maxOrderAmount=dollarsToCents(String(data.get("maxOrderAmount")));maxTotalAmount=edit?maxOrderAmount:dollarsToCents(String(data.get("maxTotalAmount")));if(maxTotalAmount<maxOrderAmount)throw Error("Total budget must be at least the maximum per order.");}
     catch(error){status.textContent=error instanceof Error?error.message:"Invalid amount.";return;}
     submit.disabled=true;clearSecret();const version=secretVersion;
-    const body={action:"issue",label:String(data.get("label")),scopes:["catalog:read","orders:create","orders:read-own"],productScope:restrictProducts.checked?"selected":"all_active",allowedProductIds:restrictProducts.checked?data.getAll("products"):[],allowedModes:mode === "both"?["sandbox","live"]:[mode],currency:"usd",quantityScope:"request_limit",maxOrderAmount,maxTotalAmount,
-      ...Object.fromEntries(["expiresInMinutes","maxOrders"].map(key=>[key,Number(data.get(key))]))};
+    const body={action:"issue",label:String(data.get("label")),scopes:edit?["catalog:read","orders:edit"]:["catalog:read","orders:create","orders:read-own"],productScope:restrictProducts.checked?"selected":"all_active",allowedProductIds:restrictProducts.checked?data.getAll("products"):[],allowedModes:mode === "both"?["sandbox","live"]:[mode],currency:"usd",quantityScope:"request_limit",maxOrderAmount,maxTotalAmount,
+      expiresInMinutes:Number(data.get("expiresInMinutes")),maxOrders:edit?1:Number(data.get("maxOrders")),...(edit?{editOrderId:String(data.get("editOrderId"))}:{})};
     void request("POST",body,issueKey).then(result=>{
       const token=typeof result.token === "string" && /^3dlp_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(result.token)?result.token:"";
       const canReveal=Boolean(token&&version===secretVersion&&panel.open&&root.isConnected&&auth.currentUser);

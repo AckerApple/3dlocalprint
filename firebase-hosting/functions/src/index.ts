@@ -4,7 +4,7 @@ import { FIXED_TEST_PRODUCT_ID, fixedCheckoutLine } from "./fixedCheckout";
 import { CheckoutLinkError, checkoutRateLimit, manageCheckoutLink, resolveCheckoutToken } from "./checkoutLinks";
 import {CheckoutStateError,prepareExistingOrderCheckout,retireExistingOrderCheckout,beginCheckoutTransition,releaseCheckoutTransition,expireUnpaidCheckout,checkoutFingerprint} from "./orderCheckoutService";
 import { ownsCheckout, publicOrderCheckout } from "./orderCheckoutSupport";
-import { IntegrationError, integrationAllowsProduct, parseIntegrationToken, verifyIntegrationGrant, buildIntegrationGrant, assertIntegrationOrder, reserveIntegrationOrder, integrationSummary, type IntegrationGrant } from "./orderIntegrationSupport";
+import { IntegrationError, integrationAllowsProduct, parseIntegrationToken, verifyIntegrationGrant, buildIntegrationGrant, assertIntegrationOrder, reserveIntegrationOrder, integrationSummary, validEditOrderId, type IntegrationScope, type IntegrationGrant } from "./orderIntegrationSupport";
 import { customOrderRequestId, customerCollection, verifiedCustomerName, assertCurrentPaidSession, decodeOrderImage } from "./customOrderSupport";
 import { onRequest } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
@@ -3300,34 +3300,30 @@ export const createCustomOrder = onRequest(
   },
 );
 
-export const updateCustomOrder = onRequest(
-  { region: "us-central1", secrets: [STRIPE_SECRET_KEY, STRIPE_TEST_SECRET_KEY] },
-  async (request, response) => {
-    setCorsHeaders(response, request.header("origin") || "");
-    if (request.method === "OPTIONS") {
-      response.status(204).send("");
-      return;
-    }
-    if (request.method !== "POST") {
-      response.status(405).json({ error: "Method not allowed" });
-      return;
-    }
+type ScopedEditGrant = IntegrationGrant & { id: string; ref: ReturnType<ReturnType<typeof getAdminDb>["doc"]> };
+const scopedEditVersion = (order: any) => createHash("sha256").update(JSON.stringify([
+  order.checkoutSessionId, checkoutFingerprint(order), order.customerName, order.customerEmail, order.checkoutChannel,
+])).digest("hex");
 
+function assertEditTarget(grant: Pick<IntegrationGrant,"editOrderId"|"allowedModes">, id: string, order: any) {
+  if (!validEditOrderId(id) || id !== grant.editOrderId || !order || order.orderType !== CUSTOM_ORDER_TYPE) {
+    throw new IntegrationError(404,"integration_order_not_found");
+  }
+  if (order.status !== "checkout_created" || order.paidAt || !order.checkoutSessionId ||
+      !grant.allowedModes.includes(order.stripeMode) || order.currency !== "usd") {
+    throw new IntegrationError(409,"integration_order_not_editable");
+  }
+}
+
+async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEmail: string, scoped?: ScopedEditGrant) {
     let editLock:any;let replacementStarted=false;
     try {
-      const requestedByAdminEmail = await requireAdmin(request);
-      if(["get_checkout_link","issue_checkout_link","revoke_checkout_link"].includes(String(request.body?.action||""))){
-        if(Object.keys(request.body).some(key=>!["action","orderId"].includes(key)))throw new CheckoutLinkError(400,"Unexpected checkout-link fields.");
-        await checkoutRateLimit(getAdminDb(),requestedByAdminEmail,"admin-links",30);
-        const action=request.body.action==="get_checkout_link"?"get":request.body.action==="issue_checkout_link"?"issue":"revoke";
-        response.json(await manageCheckoutLink(getAdminDb(),String(request.body.orderId||""),action,requestedByAdminEmail));return;
-      }
-      const updateRequestId = customOrderRequestId(requestedByAdminEmail, request.header("x-idempotency-key"));
-      const orderId = normalizeString(request.body?.orderId, 200);
-      const customerName = normalizeString(request.body?.customerName, 160);
-      const customerEmail = normalizeEmail(normalizeString(request.body?.customerEmail, 254));
-      const amountShipping = Math.max(0, Math.round(Number(request.body?.amountShipping) || 0));
-      const sourceUrl = normalizeString(request.body?.sourceUrl, 2000) || PUBLIC_SITE_ORIGIN;
+      const updateRequestId = customOrderRequestId(scoped ? "integration-edit:"+scoped.id : requestedByAdminEmail, key);
+      const orderId = normalizeString(body?.orderId, 200);
+      let customerName = normalizeString(body?.customerName, 160);
+      let customerEmail = normalizeEmail(normalizeString(body?.customerEmail, 254));
+      let amountShipping = Math.max(0, Math.round(Number(body?.amountShipping) || 0));
+      const sourceUrl = normalizeString(body?.sourceUrl, 2000) || PUBLIC_SITE_ORIGIN;
       if (!orderId) throw new Error("custom_order_id_required");
       if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) throw new Error("invalid_customer_email");
 
@@ -3337,31 +3333,41 @@ export const updateCustomOrder = onRequest(
       const existing = snapshot.data() || {};
       if (String(existing.orderType || "") !== CUSTOM_ORDER_TYPE) throw new Error("custom_order_not_editable");
       const existingStatus = String(existing.status || "");
-      const editDigest=createHash("sha256").update(JSON.stringify(request.body)).digest("hex");
-      if(existing.lastCheckoutEditRequest===updateRequestId){if(existing.lastCheckoutEditDigest!==editDigest)throw new CheckoutStateError(409,"order_request_conflict");const saved=existing.replacedByOrderId?(await getAdminDb().collection("orders").doc(existing.replacedByOrderId).get()).data()||existing:existing;response.json({ok:true,orderId:saved.id||orderId,checkoutSessionId:saved.checkoutSessionId,checkoutLinkSessionId:saved.checkoutLinkSessionId,checkoutUrl:saved.checkoutUrl||"",stripeMode:saved.stripeMode});return;}
+      if (scoped) {
+        assertEditTarget(scoped,orderId,existing);
+        customerName=String(existing.customerName || "");
+        customerEmail=String(existing.customerEmail || "");
+        amountShipping=Number(existing.amountShipping || 0);
+      }
+      const editDigest=createHash("sha256").update(JSON.stringify(body)).digest("hex");
+      if(existing.lastCheckoutEditRequest===updateRequestId){if(existing.lastCheckoutEditDigest!==editDigest)throw new CheckoutStateError(409,"order_request_conflict");const saved=existing.replacedByOrderId?(await getAdminDb().collection("orders").doc(existing.replacedByOrderId).get()).data()||existing:existing;return {ok:true,orderId:saved.id||orderId,checkoutSessionId:saved.checkoutSessionId,checkoutLinkSessionId:saved.checkoutLinkSessionId,checkoutUrl:saved.checkoutUrl||"",stripeMode:saved.stripeMode};}
 
+      if (scoped && (scoped.orderCount !== 0 || scoped.editOrderVersion !== scopedEditVersion(existing))) {
+        throw new IntegrationError(409,"integration_edit_order_changed");
+      }
       if (!["checkout_created", "closed"].includes(existingStatus)) throw new Error("custom_order_not_editable");
 
       const cartItems = normalizeCheckoutCartItems(
-        Array.isArray(request.body?.cartItems) ? request.body.cartItems : [],
+        Array.isArray(body?.cartItems) ? body.cartItems : [],
         99999,
       );
       if (!cartItems.length) throw new Error("custom_order_items_required");
-      const lineItems = resolveEditableCheckoutLineItems(
-        cartItems,
-        await loadProductCatalog(),
-        existing.lineItems,
-        String(existing.currency || "usd"),
-      );
+      const catalog=await loadProductCatalog();
+      const lineItems=scoped ? resolveCheckoutLineItems(cartItems,catalog)
+        : resolveEditableCheckoutLineItems(cartItems,catalog,existing.lineItems,String(existing.currency || "usd"));
       const currencies = new Set(lineItems.map((item) => item.currency));
       if (currencies.size !== 1) throw new Error("custom_order_currency_mismatch");
       const currency = lineItems[0].currency;
-      const requestedStripeMode = String(request.body?.stripeMode || existing.stripeMode || "live");
+      const requestedStripeMode = String(body?.stripeMode || existing.stripeMode || "live");
       const stripeMode: "sandbox" | "live" = requestedStripeMode === "sandbox" ? "sandbox" : "live";
       const existingStripeMode: "sandbox" | "live" = String(existing.stripeMode || "") === "sandbox"
         ? "sandbox"
         : "live";
       const modeChanged = existingStripeMode !== stripeMode;
+
+      if (scoped) assertIntegrationOrder(scoped,{
+        cartItems:body.cartItems,stripeMode,expectedAmountTotal:body.expectedAmountTotal,
+      },lineItems,amountShipping,stripeMode);
 
       if (existingStatus === "closed") {
         const amountSubtotal = lineItems.reduce((total, item) => total + (item.unitAmount * item.quantity), 0);
@@ -3396,8 +3402,7 @@ export const updateCustomOrder = onRequest(
             updatedByAdminEmail: requestedByAdminEmail,
           }, { merge: true });
         }
-        response.status(200).json({ ok: true, orderId: targetOrderId, closedOrderUpdated: true, modeChanged, stripeMode });
-        return;
+        return { ok: true, orderId: targetOrderId, closedOrderUpdated: true, modeChanged, stripeMode };
       }
 
       const amountSubtotal = lineItems.reduce((total, item) => total + (item.unitAmount * item.quantity), 0);
@@ -3408,7 +3413,15 @@ export const updateCustomOrder = onRequest(
       const successUrl = appendUrlParams(getPublicOrderUrl(PUBLIC_SITE_ORIGIN, targetOrderId, customerEmail).replace("/order.html", "/receipt.html"), { session_id: "{CHECKOUT_SESSION_ID}" });
       const stripe = getStripeClientForMode(stripeMode);
       if(existing.checkoutChannel==="embedded")existingOrderCheckoutDependencies().parameters(targetOrderId,{...existing,lineItems,currency,amountSubtotal,amountShipping,amountTotal,customerEmail});
-      editLock=await beginCheckoutTransition(getAdminDb(),orderId,"edit",updateRequestId+":"+editDigest,existing.checkoutSessionId);
+      editLock=await beginCheckoutTransition(getAdminDb(),orderId,"edit",updateRequestId+":"+editDigest,existing.checkoutSessionId,
+        ["checkout_created"],scoped ? async(tx,current)=>{
+          const currentGrant=(await tx.get(scoped.ref)).data();
+          verifyIntegrationGrant(currentGrant,scoped.tokenHash,"orders:edit");
+          assertEditTarget(currentGrant,orderId,current);
+          if(currentGrant.orderCount!==0 || currentGrant.editOrderVersion!==scopedEditVersion(current)
+            || currentGrant.editOrderVersion!==scoped.editOrderVersion) throw new IntegrationError(409,"integration_edit_order_changed");
+          reserveIntegrationOrder(currentGrant,amountTotal);
+        } : undefined);
       await expireUnpaidCheckout(getStripeClientForMode(existingStripeMode),orderId,editLock.order,editLock.lease.id);
       replacementStarted=true;
       const session = await stripe.checkout.sessions.create(existing.checkoutChannel==="embedded" ? existingOrderCheckoutDependencies().parameters(targetOrderId,{...existing,lineItems,currency,amountSubtotal,amountShipping,amountTotal,customerEmail}) : {
@@ -3475,18 +3488,47 @@ export const updateCustomOrder = onRequest(
         createdAt: modeChanged ? updatedAt : String(existing.createdAt || updatedAt),
         updatedAt,
         updatedByAdminEmail: requestedByAdminEmail,
+        ...(scoped ? { updatedByIntegrationId: scoped.id } : {}),
         ...(modeChanged ? { convertedFromOrderId: orderId } : {}),
       };
       await getAdminDb().runTransaction(async(tx:any)=>{const current=(await tx.get(orderRef)).data();
         if(current?.checkoutTransition?.id!==editLock.lease.id||current.status!=="checkout_created"||current.paidAt||current.checkoutSessionId!==editLock.lease.sourceSessionId||checkoutFingerprint(current)!==editLock.lease.fingerprint)throw new CheckoutStateError(409,"checkout_changed");
         tx.set(targetOrderRef,updatedOrder,{merge:!modeChanged});
+        if(scoped)tx.set(scoped.ref,{orderCount:1,reservedAmount:amountTotal},{merge:true});
         if(modeChanged)tx.set(orderRef,{status:"canceled",checkoutTransition:null,replacedByOrderId:targetOrderId,lastCheckoutEditRequest:updateRequestId,lastCheckoutEditDigest:editDigest,updatedAt},{merge:true});
       });
 
 
-      response.status(200).json({ ok: true, orderId: targetOrderId, checkoutSessionId:session.id,checkoutLinkSessionId:updatedOrder.checkoutLinkSessionId, publicOrderUrl, checkoutUrl: session.url || "", modeChanged, stripeMode });
+      return { ok: true, orderId: targetOrderId, checkoutSessionId:session.id,checkoutLinkSessionId:updatedOrder.checkoutLinkSessionId, publicOrderUrl, checkoutUrl: session.url || "", modeChanged, stripeMode };
     } catch (error) {
       if(editLock&&!replacementStarted)await releaseCheckoutTransition(getAdminDb(),editLock.ref,editLock.lease);
+      throw error;
+    }
+}
+
+export const updateCustomOrder = onRequest(
+  { region: "us-central1", secrets: [STRIPE_SECRET_KEY, STRIPE_TEST_SECRET_KEY] },
+  async (request, response) => {
+    setCorsHeaders(response, request.header("origin") || "");
+    if (request.method === "OPTIONS") {
+      response.status(204).send("");
+      return;
+    }
+    if (request.method !== "POST") {
+      response.status(405).json({ error: "Method not allowed" });
+      return;
+    }
+
+    try {
+      const requestedByAdminEmail = await requireAdmin(request);
+      if(["get_checkout_link","issue_checkout_link","revoke_checkout_link"].includes(String(request.body?.action||""))){
+        if(Object.keys(request.body).some(key=>!["action","orderId"].includes(key)))throw new CheckoutLinkError(400,"Unexpected checkout-link fields.");
+        await checkoutRateLimit(getAdminDb(),requestedByAdminEmail,"admin-links",30);
+        const action=request.body.action==="get_checkout_link"?"get":request.body.action==="issue_checkout_link"?"issue":"revoke";
+        response.json(await manageCheckoutLink(getAdminDb(),String(request.body.orderId||""),action,requestedByAdminEmail));return;
+      }
+      response.status(200).json(await applyCustomOrderEdit(request.body,request.header("x-idempotency-key"),requestedByAdminEmail));
+    } catch (error) {
       const message = error instanceof Error ? error.message : "";
       logger.error("updateCustomOrder failed", error);
       if(error instanceof CheckoutLinkError){response.status(error.status).json({error:error.message});return;}
@@ -4758,24 +4800,34 @@ export const manageOrderImage = onRequest({region:"us-central1"}, async (request
   }
 });
 
-async function requireOrderIntegration(request: {header:(name:string)=>string|undefined}, scope: "catalog:read"|"orders:create"|"orders:read-own") {
+async function requireOrderIntegration(request: {header:(name:string)=>string|undefined}, scope: IntegrationScope) {
   const parsed = parseIntegrationToken(request.header("authorization") || "");
-  const raw = (await getAdminDb().collection("order_integrations").doc(parsed.id).get()).data();
+  const ref=getAdminDb().collection("order_integrations").doc(parsed.id);
+  const raw = (await ref.get()).data();
   verifyIntegrationGrant(raw, parsed.tokenHash, scope);
   if (!(await isAdminEmail(raw.ownerEmail))) throw new IntegrationError(403,"integration_owner_denied");
-  return {...raw,id:parsed.id};
+  return {...raw,id:parsed.id,ref};
 }
 function integrationOrderView(id:string, data:Record<string,any>) {
+  // The same existing session proof used by the web admin, not a new short token.
+  let customerCheckoutUrl = "";
+  const proof=String(data.checkoutLinkSessionId || data.checkoutSessionId || "");
+  const expectedMode=data.stripeMode === "live" ? "live" : "test";
+  if(/^custom_[a-f0-9]{32}$/.test(id) && new RegExp(`^cs_${expectedMode}_[A-Za-z0-9]{16,200}$`).test(proof)
+    && Array.isArray(data.lineItems) && data.lineItems.length && data.lineItems.every(fixedCheckoutLine)) {
+    const link=new URL("/cart.html",PUBLIC_SITE_ORIGIN);link.searchParams.set("orderId",id);link.hash=new URLSearchParams({checkout:proof}).toString();customerCheckoutUrl=link.toString();
+  }
+
   const mode = data.stripeMode === "live" ? "live" : "sandbox";
   const url = new URL(getAdminOrderUrl(PUBLIC_SITE_ORIGIN,id));
   url.searchParams.set("orderMode",mode === "live" ? "live" : "test");
-  return {orderId:id,adminOrderUrl:url.toString(),checkoutUrl:String(data.checkoutUrl || ""),stripeMode:mode,livemode:mode === "live",
+  return {orderId:id,adminOrderUrl:url.toString(),checkoutUrl:String(data.checkoutUrl || ""),customerCheckoutUrl,stripeMode:mode,livemode:mode === "live",
     status:String(data.status || "unknown"),paymentStatus:data.paidAt || data.status === "paid" ? "paid" : data.status === "checkout_created" ? "unpaid" : "unknown",
     amountTotal:Number(data.amountTotal || 0),currency:String(data.currency || "usd"),
     lineItems:(Array.isArray(data.lineItems)?data.lineItems:[]).map((x:any)=>({productId:x.productId,variationId:x.variationId,badgeName:x.badgeName||"",title:x.title,quantity:x.quantity,unitAmount:x.unitAmount}))};
 }
 function sendIntegrationFailure(response:any, error:unknown) {
-  if (error instanceof IntegrationError) {response.status(error.status).json({error:error.code});return;}
+  if (error instanceof IntegrationError || error instanceof CheckoutStateError) {response.status(error.status).json({error:error.code});return;}
   const message = error instanceof Error ? error.message : "";
   if (message === "Enter a badge name of 1–15 characters on one line." || /^(Product|Product option|Product price) is unavailable:/.test(message)) {
     response.status(400).json({error:"integration_order_invalid"});return;
@@ -4797,6 +4849,47 @@ export const orderIntegrationApi = onRequest(
         const products=Array.from((await loadProductCatalog()).values()).filter(p=>p.active&&integrationAllowsProduct(grant,p.id));
         response.json({products:products.map(p=>({id:p.id,title:p.title,slug:p.slug,unitAmount:p.unitAmount,currency:p.currency,variations:p.variations||[],requiresBadgeName:p.slug === "custom-name-badges"})),
           limits:{allowedModes:grant.allowedModes,currency:grant.currency,maxOrderAmount:grant.maxOrderAmount,maxQuantity:grant.maxQuantity,quantityScope:grant.quantityScope || "per_grant",expiresAt:grant.expiresAt}});return;
+      }
+      if (["GET","POST"].includes(request.method) && resource === "order-edit") {
+        const grant=await requireOrderIntegration(request,"orders:edit");
+        const orderId=request.method==="GET"?request.query.orderId:request.body?.orderId;
+        if (!validEditOrderId(orderId) || grant.editOrderId!==orderId) throw new IntegrationError(404,"integration_order_not_found");
+        const ref=getAdminDb().collection("orders").doc(orderId);
+        if (request.method==="GET") {
+          const order=(await ref.get()).data();
+          assertEditTarget(grant,orderId,order);
+          const {customerCheckoutUrl,checkoutUrl,...view}=integrationOrderView(orderId,order!);
+          response.json({...view,editUsed:grant.orderCount!==0,canEdit:grant.orderCount===0&&grant.editOrderVersion===scopedEditVersion(order)});return;
+        }
+        const body=request.body;
+        if (!body || Array.isArray(body) || Object.keys(body).some(k=>!["orderId","cartItems","expectedAmountTotal","expectedMode"].includes(k))
+          || !Number.isSafeInteger(body.expectedAmountTotal) || body.expectedAmountTotal<1 || body.expectedAmountTotal>1000000
+          || !Array.isArray(body.cartItems) || !body.cartItems.length || body.cartItems.length>100
+          || body.cartItems.some((row:any)=>!row || Array.isArray(row) || Object.keys(row).some(k=>!["productId","variationId","badgeName","quantity"].includes(k))
+            || !Number.isInteger(row.quantity) || row.quantity<1 || row.quantity>99)) throw new IntegrationError(400,"integration_order_invalid");
+        if (!["live","sandbox"].includes(body.expectedMode) || !grant.allowedModes.includes(body.expectedMode))
+          throw new IntegrationError(403,"integration_limit_denied");
+        const stableBody={orderId,cartItems:body.cartItems,expectedAmountTotal:body.expectedAmountTotal,expectedMode:body.expectedMode};
+        const result=await applyCustomOrderEdit(stableBody,request.header("x-idempotency-key"),grant.ownerEmail,grant);
+        const order=(await ref.get()).data();
+        if (!order || result.orderId!==orderId || result.checkoutSessionId!==order.checkoutSessionId) throw new IntegrationError(409,"integration_edit_order_changed");
+        const {customerCheckoutUrl,checkoutUrl,...view}=integrationOrderView(orderId,order);
+        let shortLink;
+        try {
+          shortLink=await manageCheckoutLink(getAdminDb(),orderId,"issue",grant.ownerEmail,async(tx,current)=>{
+            const currentGrant=(await tx.get(grant.ref)).data();
+            verifyIntegrationGrant(currentGrant,grant.tokenHash,"orders:edit");
+            assertEditTarget(currentGrant,orderId,current);
+            if(currentGrant.orderCount!==1 || current.checkoutTransition || current.checkoutSessionId!==result.checkoutSessionId)
+              throw new IntegrationError(409,"integration_edit_order_changed");
+          });
+        } catch {
+          // The edit is committed. The same request can retry link delivery without making another edit.
+          logger.warn("Scoped edit checkout link unavailable");
+        }
+        response.json({ok:true,...view,editUsed:true,...(shortLink && "checkoutUrl" in shortLink
+          ? {shortCheckoutUrl:shortLink.checkoutUrl,customerReference:shortLink.customerReference}
+          : {shortCheckoutUrl:null})});return;
       }
       if (request.method === "POST" && resource === "orders") {
         const grant=await requireOrderIntegration(request,"orders:create");
@@ -4835,7 +4928,16 @@ export const manageOrderIntegrations = onRequest({region:"us-central1"},async(re
       const catalog=await loadProductCatalog();
       if(built.grant.allowedProductIds.some(id=>!catalog.get(id)?.active))throw new IntegrationError(400,"integration_product_unavailable");
       const ref=collection.doc(id);
-      await getAdminDb().runTransaction(async tx=>{if((await tx.get(ref)).exists)throw new IntegrationError(409,"integration_issue_already_used");tx.create(ref,built.grant);});
+      await getAdminDb().runTransaction(async tx=>{
+        if((await tx.get(ref)).exists)throw new IntegrationError(409,"integration_issue_already_used");
+        if(built.grant.editOrderId){
+          const order=(await tx.get(getAdminDb().collection("orders").doc(built.grant.editOrderId))).data();
+          assertEditTarget(built.grant,built.grant.editOrderId,order);
+          if(order?.checkoutTransition)throw new IntegrationError(409,"integration_edit_order_changed");
+          built.grant.editOrderVersion=scopedEditVersion(order);
+        }
+        tx.create(ref,built.grant);
+      });
       response.json({token:built.token,integration:integrationSummary(id,built.grant),notice:"Shown once. Store only in your approved local credential store."});return;
     }
     if(request.body?.action === "revoke"){

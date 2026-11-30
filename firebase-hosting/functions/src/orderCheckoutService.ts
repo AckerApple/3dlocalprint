@@ -51,7 +51,7 @@ export async function expireUnpaidCheckout(stripe: any, id: string, order: any, 
     }
     return session;
 }
-export async function beginCheckoutTransition(db: any, id: string, kind: string, key: string, expectedSession?: string, allowedStatuses = ["checkout_created"]) {
+export async function beginCheckoutTransition(db: any, id: string, kind: string, key: string, expectedSession?: string, allowedStatuses = ["checkout_created"], authorize?: (tx: any, order: any) => Promise<void>) {
     const ref = db.collection('orders').doc(id);
     const result = await db.runTransaction(async (tx: any) => {
         const snap = await tx.get(ref);
@@ -62,6 +62,7 @@ export async function beginCheckoutTransition(db: any, id: string, kind: string,
             conflict('order_not_payable');
         if (expectedSession && order.checkoutSessionId !== expectedSession)
             conflict('checkout_changed');
+        await authorize?.(tx, order);
         const previous = order.checkoutTransition;
         if (previous) {
             if (previous.kind !== kind || previous.requestKey !== key)

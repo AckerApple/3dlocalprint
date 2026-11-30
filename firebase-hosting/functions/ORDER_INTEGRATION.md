@@ -44,6 +44,7 @@ New maximum-per-order and total-budget inputs both default to **$200.00**; exact
 integer-cent conversion sends `20000` for each. Dollar entry rejects exponents,
 more than two decimal places, zero, values over $10,000, and a total budget below
 the per-order limit. Defaults do not modify issued grants or pending order drafts.
+The pending Beverly/Paula/Dipa/Julie order remains **$20**, not $200, and unsubmitted.
 
 Publishing this revision requires only the Laptop order access frontend page and
 its required bundle plus `manageOrderIntegrations` and `orderIntegrationApi`.
@@ -62,6 +63,37 @@ Direct CLI base: `https://us-central1-threedlocalprint.cloudfunctions.net/orderI
 Firebase Hosting aliases: `/api/integrations/catalog` and `/api/integrations/orders`. The CLI uses the direct function URL because the custom domain’s static hosting already uses direct function calls. Admin grant management is `manageOrderIntegrations`, with alias `/api/admin/order-integrations`.
 
 Admin page after deployment: `https://3dlocalprint.com/admin/integrations/index.html`. It requires normal Google admin sign-in, explicit product selection and access approval, and defaults to test mode. Credential display clears on request, sign-out, or after two minutes. No credential is saved in browser storage. A lost issuance response cannot recover the raw credential; inspect/revoke that grant and issue a new one.
+
+## Read-only preflight and checkout links
+
+`node scripts/3dlocalprint-cli.mjs preflight` reports local runtime configuration
+and attempts only the existing authenticated catalog GET. With `--file order.json
+--mode live --max-total 2000`, it also checks the permitted catalog's prices,
+options, names, mode and per-order limit against that draft. It does not create,
+reserve, pay, issue credentials, or prove another order does not exist. Missing
+access or an invalid quote exits with status 2 and an actionable JSON diagnostic.
+Draft parse errors never include file contents. Actual deployed runtime/revisions
+must be checked separately; local metadata and a Pages push are not deployment
+proof. Node 22 is declared in the functions package and lock metadata; no tool
+installation or production runtime update is performed by preflight.
+
+Authenticated own-order responses retain the original `checkoutUrl` Stripe field
+for compatibility and add `customerCheckoutUrl` for supported fixed-total items.
+The latter uses the existing stable web checkout proof, including after embedded
+migration or paid retries; it does not issue a short link or another session.
+Other integrations still cannot read the order, contacts or private images. The
+CLI validates link origin, order ID and session mode and labels its constructed
+or returned website URL `customerCheckoutVerified: false`: parsing a link is not
+proof that the live payment page loaded. It handles valid first-party links when
+the embedded order no longer has a hosted Stripe URL, without treating that as a
+reason to start another order or reset payment status.
+
+Always reconcile the saved order/request using its original idempotency key and
+normal authorized owner/order access before submitting. If duplicate inspection
+is unavailable or a prior write is uncertain, stop; do not try a new key. These
+local changes require publication of `orderIntegrationApi` to return its new
+field, but change no authentication scopes or public permissions. The separate
+access-form update still requires its reviewed `manageOrderIntegrations` revision.
 
 ## CLI
 
@@ -129,3 +161,34 @@ No live order or payment link is claimed until step 6 succeeds.
 - Raw credentials are neither logged nor persisted in server documents/browser storage. CLI credentials travel only to the fixed HTTPS function endpoint (no redirects). Local storage is an explicitly approved Keychain operation; tests mock it. Real issuance/login/Keychain behavior remains an activation smoke check, not a completed credential setup.
 
 The review found and addressed the overlapping-rules risk. It is a static review plus application tests, not a Firestore Rules compiler/emulator verification.
+
+### Edit one existing unpaid custom order
+
+On **Laptop order access**, choose **Edit one existing unpaid order**. Enter
+the order ID, the existing live/test mode, a dollar limit, and an expiry.
+An owner-approved grant permits one successful item edit to the specified
+order and access to its short checkout link. Existing grants do not gain edit
+access. The grant is bound to the exact checkout state at issuance, so get a
+new grant if the order changed in the meantime. Customer, shipping, mode and
+order ID stay the same. Paid, processing, canceled and closed orders cannot
+be edited through this grant.
+
+After the owner saves the grant in the laptop's hidden CLI login prompt:
+
+```sh
+node scripts/3dlocalprint-cli.mjs order inspect-edit ORDER_ID
+node scripts/3dlocalprint-cli.mjs order edit ORDER_ID --file items.json --mode live --max-total 2500 --idempotency-key UNIQUE_STABLE_KEY
+```
+
+`items.json` contains only `cartItems` with the complete desired set of rows.
+Amounts on the command line are cents. The server prices the items, enforces
+the approved limit and exact total, and uses the existing Stripe-safe edit
+flow. It returns the existing order URL and the branded short checkout link
+when available. It does not renew revoked or expired links. If the request
+times out, use the same key and unchanged payload, or inspect first; do not
+create a second order. If the response confirms the edit without a short
+link, the edit is saved and a link was not returned.
+
+Deployment requires the updated `orderIntegrationApi` and
+`manageOrderIntegrations` functions and the updated Laptop order access
+page. No new IAM, Firestore collection or public rules are required.
