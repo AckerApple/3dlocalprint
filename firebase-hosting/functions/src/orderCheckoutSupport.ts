@@ -66,10 +66,15 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
     const canShowEstimate = order.taxPricing === "inclusive" && canPay && !order.checkoutTransition
         && Number.isSafeInteger(savedEstimate) && savedEstimate >= 0 && savedEstimate < total
         && session.automatic_tax?.status === "requires_location_inputs";
+    const estimateAge = Date.now() - Date.parse(String(order.checkoutTaxEstimateAt || ""));
+    const estimatedAdded = order.taxPricing === "exclusive" && canPay && !order.checkoutTransition &&
+        Number.isSafeInteger(savedEstimate) && savedEstimate >= 0 && Number.isSafeInteger(total + savedEstimate) &&
+        estimateAge >= 0 && estimateAge < 24 * 60 * 60 * 1000 &&
+        session.automatic_tax?.status === "requires_location_inputs";
     const checkoutTax: CheckoutTaxBreakdown = useQuote && calculated ? calculated : {
-        status: recorded ? "recorded" : canShowEstimate ? "estimated" : session.automatic_tax?.status === "failed" || paymentStatus === "paid" ? "unavailable" : "pending",
-        amountItems: subtotal, amountShipping: shipping, amountTotal: total,
-        amountTaxAdded: recorded ? storedAddedTax : 0, amountTaxIncluded: recorded ? storedTax - storedAddedTax : canShowEstimate ? savedEstimate : 0,
+        status: recorded ? "recorded" : (canShowEstimate || estimatedAdded) ? "estimated" : session.automatic_tax?.status === "failed" || paymentStatus === "paid" ? "unavailable" : "pending",
+        amountItems: subtotal, amountShipping: shipping, amountTotal: estimatedAdded ? total + savedEstimate : total,
+        amountTaxAdded: recorded ? storedAddedTax : estimatedAdded ? savedEstimate : 0, amountTaxIncluded: recorded ? storedTax - storedAddedTax : canShowEstimate ? savedEstimate : 0,
         fixedTotal, exempt: false,
     };
     const canContinueHosted = canPay && !order.checkoutTransition && (session.ui_mode == null || session.ui_mode === "hosted")

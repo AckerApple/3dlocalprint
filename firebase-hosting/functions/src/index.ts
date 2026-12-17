@@ -3428,7 +3428,7 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
       const nextComps = lineItems.filter(isComplimentaryLine);
       const compsChanged = JSON.stringify(previousComps) !== JSON.stringify(nextComps);
 
-      if (existing.taxPricing === "inclusive" && existingStatus === "closed")
+      if (["inclusive","exclusive"].includes(existing.taxPricing) && existingStatus === "closed")
         throw new CheckoutStateError(409, "Tax-inclusive closed orders cannot be edited here.");
       if (existingStatus === "closed") {
         if (compsChanged) throw new CheckoutStateError(409, "Complimentary items can only be changed on an unpaid order.");
@@ -3511,7 +3511,7 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
           checkoutUrl:existing.checkoutUrl || "",stripeMode,checkoutSessionPreserved:true,
           checkoutExpired:session.status === "expired"};
       }
-      if (existing.taxPricing === "inclusive")
+      if (["inclusive","exclusive"].includes(existing.taxPricing))
         throw new CheckoutStateError(409, "Use the delivery and included-tax controls for this order. These changes would replace its inclusive checkout.");
       if(existing.checkoutChannel==="embedded")existingOrderCheckoutDependencies().parameters(targetOrderId,{...existing,lineItems,currency,amountSubtotal,amountShipping,amountTotal,customerEmail});
       editLock=await beginCheckoutTransition(getAdminDb(),orderId,"edit",updateRequestId+":"+editDigest,existing.checkoutSessionId,
@@ -3635,18 +3635,19 @@ async function manageInclusiveDelivery(action: string, body: any, adminEmail: st
   const stripe = getStripeClientForMode(order.stripeMode);
   const source = await stripe.checkout.sessions.retrieve(order.checkoutSessionId,{expand:["payment_intent"]});
   validateInclusiveSource(orderId,order,source);
+  const taxBehavior = action === "preview_exclusive_tax" || action === "prepare_exclusive_checkout" ? "exclusive" : "inclusive";
   let calculation: Stripe.Tax.Calculation;
-  try { calculation = await stripe.tax.calculations.create(inclusiveCalculationParams(input)); }
+  try { calculation = await stripe.tax.calculations.create(inclusiveCalculationParams(input,taxBehavior)); }
   catch { throw new CheckoutStateError(409, "Stripe could not quote tax for the saved delivery address. No checkout was changed."); }
-  const quote = readInclusiveCalculation(input,calculation);
-  if (action === "preview_inclusive_tax") return {ok:true,...quote};
+  const quote = readInclusiveCalculation(input,calculation,taxBehavior);
+  if (action === "preview_inclusive_tax" || action === "preview_exclusive_tax") return {ok:true,...quote};
   if (body.approval !== quote.approval)
     throw new CheckoutStateError(409, "The address, order, or quote changed. Preview the tax again before replacing checkout.");
 
   let lock: Awaited<ReturnType<typeof beginCheckoutTransition>> | undefined;
   let oldSessionRetired = false;
   try {
-    lock = await beginCheckoutTransition(db,orderId,"edit",`inclusive:${quote.approval}`,order.checkoutSessionId,
+    lock = await beginCheckoutTransition(db,orderId,"edit",`${taxBehavior}:${quote.approval}`,order.checkoutSessionId,
       ["checkout_created"],async(tx,current)=>{
         const customer = await tx.get(customerRef);
         // authorizer runs before the transition marker is written.
@@ -3661,10 +3662,12 @@ async function manageInclusiveDelivery(action: string, body: any, adminEmail: st
       success_url:appendUrlParams(publicOrderUrl.replace("/order.html","/receipt.html"),{session_id:"{CHECKOUT_SESSION_ID}"}),
       cancel_url:`${PUBLIC_SITE_ORIGIN}/products.html`,
       metadata:{orderId,orderType:CUSTOM_ORDER_TYPE}, payment_intent_data:{metadata:{orderId,orderType:CUSTOM_ORDER_TYPE}},
-      ...inclusiveCheckoutFields(input),
+      ...inclusiveCheckoutFields(input,taxBehavior),
     },{idempotencyKey:lock.lease.id});
     assertOrderSession(orderId,{...order,checkoutSessionId:session.id},session);
-    if (session.currency !== "usd" || session.amount_total !== input.amountTotal || !session.url)
+    if (session.currency !== "usd" || session.status !== "open" || session.payment_status !== "unpaid" ||
+        session.automatic_tax?.enabled !== true || session.amount_subtotal !== input.itemsAmount ||
+        session.amount_total !== input.amountTotal || !session.url)
       throw new CheckoutStateError(409, "Stripe did not confirm the original total. The order needs checkout recovery.");
     const currentLock = lock;
     await db.runTransaction(async tx => {
@@ -3673,13 +3676,14 @@ async function manageInclusiveDelivery(action: string, body: any, adminEmail: st
         || current.paidAt || current.checkoutSessionId !== order.checkoutSessionId
         || checkoutFingerprint(current) !== currentLock.lease.fingerprint)
         throw new CheckoutStateError(409, "The order changed during checkout replacement.");
-      tx.set(orderRef,{deliveryAddress:input.address,deliveryCustomerId:customerId,taxPricing:"inclusive",
+      tx.set(orderRef,{deliveryAddress:input.address,deliveryCustomerId:customerId,taxPricing:taxBehavior,
         checkoutSessionId:session.id,checkoutLinkSessionId:order.checkoutLinkSessionId||order.checkoutSessionId,
-        checkoutUrl:session.url,checkoutChannel:"hosted",checkoutTransition:null,checkoutTaxEstimate:quote.amountTaxIncluded,
+        checkoutUrl:session.url,checkoutChannel:"hosted",checkoutTransition:null,checkoutTaxEstimate:taxBehavior === "exclusive" ? quote.amountTaxAdded : quote.amountTaxIncluded,
+        checkoutTaxEstimateAt:nowIso(),
         paymentIntentId:"",latestStripeEventId:"",stripeDashboardUrl:getStripePaymentSearchUrl(session.id,order.stripeMode),
         updatedAt:nowIso(),updatedByAdminEmail:adminEmail},{merge:true});
     });
-    return {ok:true, amountTotal:quote.amountTotal, amountTaxIncluded:quote.amountTaxIncluded,
+    return {ok:true, amountTotal:quote.amountTotal, amountTaxIncluded:quote.amountTaxIncluded, amountTaxAdded:quote.amountTaxAdded,
       checkoutSessionReplaced:true, storeCheckoutLinkPreserved:true};
   } catch (error) {
     if (lock && !oldSessionRetired) await releaseCheckoutTransition(db,lock.ref,lock.lease);
@@ -3712,7 +3716,7 @@ export const updateCustomOrder = onRequest(
         response.json(await manageCheckoutLink(getAdminDb(),String(request.body.orderId||""),action,requestedByAdminEmail));return;
       }
       const deliveryAction = request.body?.action;
-      if (["attach_delivery_address","preview_inclusive_tax","prepare_inclusive_checkout"].includes(deliveryAction)) {
+      if (["attach_delivery_address","preview_inclusive_tax","prepare_inclusive_checkout","preview_exclusive_tax","prepare_exclusive_checkout"].includes(deliveryAction)) {
         response.json(await manageInclusiveDelivery(deliveryAction, request.body, requestedByAdminEmail));
         return;
       }

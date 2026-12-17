@@ -387,9 +387,9 @@ const CartTotals = () => {
       return sum + (variation?.unitAmount ?? product.unitAmount) * item.quantity;
     }, 0);
   };
-  const percentage = (quote: CheckoutTaxBreakdown) => {
+  const percentage = (quote: CheckoutTaxBreakdown, effective = true) => {
     const pct = effectiveTaxPercent(quote.amountTotal, quote.amountTaxIncluded, quote.amountTaxAdded);
-    return pct ? ` (${pct}${quote.exempt ? "" : " effective"})` : "";
+    return pct ? ` (${pct}${quote.exempt || !effective ? "" : " effective"})` : "";
   };
   return div.class`checkout-totals`(
     div(_=> {
@@ -397,6 +397,8 @@ const CartTotals = () => {
       const containsIncluded = (known() || quote?.status === "estimated") && quote && quote.amountTaxIncluded > 0;
       return containsIncluded
         ? `Subtotal before tax: ${formatPrice(quote.amountTotal - quote.amountTaxIncluded - quote.amountTaxAdded, currency())}`
+        : quote?.status === "estimated" && !quote.fixedTotal && !quote.amountShipping
+        ? `Subtotal before tax: ${formatPrice(itemsAmount(), currency())}`
         : `Items subtotal: ${formatPrice(itemsAmount(), currency())}`;
     }),
     _=> tax()?.amountShipping && !((known() || tax()?.status === "estimated") && tax()?.amountTaxIncluded)
@@ -404,7 +406,9 @@ const CartTotals = () => {
     _=> {
       const quote = tax();
       if (quote?.status === "estimated")
-        return div(_=> `Estimated sales tax included${percentage(quote)}: ${formatPrice(quote.amountTaxIncluded, currency())}`);
+        return div(_=> quote.fixedTotal
+          ? `Sales tax included${percentage(quote)}: ${formatPrice(quote.amountTaxIncluded, currency())}`
+          : `Sales tax${percentage(quote, false)}: ${formatPrice(quote.amountTaxAdded, currency())}`);
       if (known() && quote?.amountTaxIncluded)
         return div(_=> `Sales tax included${!quote.amountTaxAdded ? percentage(quote) : ""}: ${formatPrice(quote.amountTaxIncluded, currency())}`);
       return null;
@@ -423,8 +427,9 @@ const CartTotals = () => {
     strong(_=> {
       const final = known() || tax()?.fixedTotal || order()?.paymentStatus === "paid";
       const amountTotal = tax()?.amountTotal ?? order()?.amountTotal ?? itemsAmount();
-      return `${final ? "Total" : "Before any added tax"}: ${formatPrice(amountTotal, currency())}`;
+      return `${final ? "Total" : tax()?.status === "estimated" ? "Estimated total" : "Before any added tax"}: ${formatPrice(amountTotal, currency())}`;
     }),
+    _=> tax()?.status === "estimated" ? div("Final tax depends on the delivery address used at checkout.") : null,
   );
 };
 

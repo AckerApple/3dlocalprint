@@ -23,7 +23,7 @@ export type OrderLineItem = {
 
 export type OrderRecord = {
   deliveryAddress?: DeliveryAddress | null;
-  taxPricing?: "inclusive";
+  taxPricing?: "inclusive" | "exclusive";
   customerDetailsPending?: boolean;
   orderImage?: {path: string; mime: string; uploadedAt: string};
   id: string;

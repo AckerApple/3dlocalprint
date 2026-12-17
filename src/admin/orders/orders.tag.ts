@@ -1096,13 +1096,17 @@ const findCustomerByEmail = (email = "") => {
   return customers$.value.find((customer: CustomerRecord) => customer.emailNormalized === normalized) || null;
 };
 
-const deliveryQuotes = new Map<string,{approval:string;amountTotal:number;amountTaxIncluded:number;amountBeforeTax:number}>();
+const deliveryQuotes = new Map<string,{approval:string;amountTotal:number;amountTaxIncluded:number;amountTaxAdded:number;amountBeforeTax:number;exclusive:boolean}>();
 let deliveryBusyOrder = "";
-const requestDeliveryAction = async (order: OrderRecord, customer: CustomerRecord, action: "attach_delivery_address"|"preview_inclusive_tax"|"prepare_inclusive_checkout") => {
+const requestDeliveryAction = async (order: OrderRecord, customer: CustomerRecord, action: "attach_delivery_address"|"preview_inclusive_tax"|"prepare_inclusive_checkout"|"preview_exclusive_tax"|"prepare_exclusive_checkout") => {
   if (deliveryBusyOrder) return;
-  const approval = deliveryQuotes.get(order.id)?.approval;
-  if (action === "prepare_inclusive_checkout" && (!approval || !window.confirm(
-    "Replace this Stripe session with a tax-included one? The old Stripe-hosted link will stop working. The store checkout link and total will stay the same."
+  const quote = deliveryQuotes.get(order.id);
+  const exclusive = action === "preview_exclusive_tax" || action === "prepare_exclusive_checkout";
+  const preparing = action === "prepare_inclusive_checkout" || action === "prepare_exclusive_checkout";
+  const approval = quote?.approval;
+  if (preparing && (!approval || quote?.exclusive !== exclusive || !window.confirm(exclusive
+    ? "Replace this Stripe session so applicable tax is added to the subtotal? The store checkout link stays the same. The old Stripe-hosted link will stop working."
+    : "Replace this Stripe session with a tax-included one? The old Stripe-hosted link will stop working. The store checkout link and total will stay the same."
   ))) return;
   deliveryQuotes.delete(order.id);
   deliveryBusyOrder = order.id; refreshOrderModal();
@@ -1111,14 +1115,14 @@ const requestDeliveryAction = async (order: OrderRecord, customer: CustomerRecor
     if (!token) throw Error("Sign in again.");
     const response = await fetch(getUpdateOrderUrl(),{method:"POST",
       headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
-      body:JSON.stringify({action,orderId:order.id,customerId:customer.id,...(action==="prepare_inclusive_checkout"?{approval}:{})}),
+      body:JSON.stringify({action,orderId:order.id,customerId:customer.id,...(preparing?{approval}:{})}),
     });
     const data = await response.json();
     if (!response.ok || !data.ok) throw Error(data.error || "Could not update delivery and tax.");
-    if (action === "preview_inclusive_tax") deliveryQuotes.set(order.id,data);
+    if (!preparing && action !== "attach_delivery_address") deliveryQuotes.set(order.id,{...data,exclusive});
     else toast.success(action === "attach_delivery_address"
       ? "Delivery address saved on the order. Checkout was not changed."
-      : "Tax-included checkout created. The store link was kept.");
+      : exclusive ? "Checkout updated to add sales tax. The store link was kept." : "Tax-included checkout created. The store link was kept.");
   } catch (error) { toast.error(error instanceof Error ? error.message : "Could not update delivery and tax."); }
   finally {deliveryBusyOrder="";refreshOrderModal();}
 };
@@ -1143,10 +1147,10 @@ const DeliverySection = (order: OrderRecord) => {
     && order.amountTotal <= 100_000_000 && localDate >= "2026-12-01" ? browardInclusiveEstimate(order.amountTotal,localDate) : null;
   const editable = Boolean(customer && address);
   return div.class`orders-detail-section orders-detail-section-wide`(
-    h2.class`orders-detail-section-title`("Delivery & included sales tax"),
+    h2.class`orders-detail-section-title`("Delivery & sales tax"),
     order.deliveryAddress ? p.class`orders-meta`(`Address saved on order: ${order.deliveryAddress.line1}, ${order.deliveryAddress.city}, ${order.deliveryAddress.state} ${order.deliveryAddress.postal_code}`) : null,
-    order.taxPricing === "inclusive" ? p.class`orders-meta`("The current checkout includes applicable tax in the order total.") : null,
-    broward && !quote ? p.class`orders-meta`(`Broward estimate (${(broward.rateBasisPoints / 100).toFixed(2)}%): ${formatMoney(broward.amountTaxIncluded,order.currency)} included in ${formatMoney(broward.amountTotal,order.currency)} if fully taxable. This estimate does not change the live checkout.`) : null,
+    order.taxPricing === "inclusive" ? p.class`orders-meta`("The current checkout includes applicable tax in the order total.") : order.taxPricing === "exclusive" ? p.class`orders-meta`("The current checkout adds applicable tax to the subtotal.") : null,
+    broward && !quote && order.taxPricing !== "exclusive" ? p.class`orders-meta`(`Broward estimate (${(broward.rateBasisPoints / 100).toFixed(2)}%): ${formatMoney(broward.amountTaxIncluded,order.currency)} included in ${formatMoney(broward.amountTotal,order.currency)} if fully taxable. This estimate does not change the live checkout.`) : null,
     address ? p.class`orders-meta`(`Customer’s saved address: ${address.line1}, ${address.city}, ${address.state} ${address.postal_code}`)
       : p.class`orders-meta`(matches.length > 1 ? "More than one customer matches this email. Resolve the duplicate before attaching an address." : "Save a delivery address on the customer whose email matches the order first."),
     customer && !address ? a.class`ghost-button`.href(getCustomerAdminHref(customer))("Open customer to add address") : null,
@@ -1154,14 +1158,16 @@ const DeliverySection = (order: OrderRecord) => {
       button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
         .onClick(()=>requestDeliveryAction(order,customer,"attach_delivery_address"))("Attach address only"),
       button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
+        .onClick(()=>requestDeliveryAction(order,customer,"preview_exclusive_tax"))("Preview tax added on top"),
+      button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
         .onClick(()=>requestDeliveryAction(order,customer,"preview_inclusive_tax"))("Preview included tax")
     ) : null,
     quote && editable && customer ? div.class`orders-detail-lines`(
-      DetailMoney("Before tax",quote.amountBeforeTax,order.currency), DetailMoney("Estimated included tax",quote.amountTaxIncluded,order.currency),
-      DetailMoney("Total stays",quote.amountTotal,order.currency),
-      p.class`orders-meta`("Stripe confirms the final tax using the delivery address entered at checkout. No tax will be added on top."),
+      DetailMoney("Before tax",quote.amountBeforeTax,order.currency), DetailMoney(quote.exclusive ? "Estimated tax added" : "Estimated included tax",quote.exclusive ? quote.amountTaxAdded : quote.amountTaxIncluded,order.currency),
+      DetailMoney(quote.exclusive ? "Estimated total" : "Total stays",quote.amountTotal,order.currency),
+      p.class`orders-meta`(quote.exclusive ? "Stripe confirms any added tax using the delivery address entered at checkout." : "Stripe confirms the final tax using the delivery address entered at checkout. No tax will be added on top."),
       button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
-        .onClick(()=>requestDeliveryAction(order,customer,"prepare_inclusive_checkout"))("Replace Stripe checkout with tax included")
+        .onClick(()=>requestDeliveryAction(order,customer,quote.exclusive ? "prepare_exclusive_checkout" : "prepare_inclusive_checkout"))(quote.exclusive ? "Replace Stripe checkout with tax added on top" : "Replace Stripe checkout with tax included")
     ) : null
   );
 };
