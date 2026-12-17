@@ -429,7 +429,6 @@ const CartTotals = () => {
       const amountTotal = tax()?.amountTotal ?? order()?.amountTotal ?? itemsAmount();
       return `${final ? "Total" : tax()?.status === "estimated" ? "Estimated total" : "Before any added tax"}: ${formatPrice(amountTotal, currency())}`;
     }),
-    _=> tax()?.status === "estimated" ? div("Final tax depends on the delivery address used at checkout.") : null,
   );
 };
 
@@ -535,9 +534,6 @@ const CartContent = () => {
       ),
       div.class`home-cart-footer`(
         CartTotals(),
-        p.class`legal-notice`(
-          "Checkout opens secure Stripe payment. Stripe processes payment details; 3D Local Print receives order and payment status information, not full card numbers."
-        ),
         label.class`legal-checkbox-row`(
           input
             .type`checkbox`
