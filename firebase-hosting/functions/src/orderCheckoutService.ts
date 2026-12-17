@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ownsCheckout, publicOrderCheckout } from "./orderCheckoutSupport";
-import { fixedCheckoutLine } from "./fixedCheckout";
+import { fixedCheckoutLine, isComplimentaryLine } from "./fixedCheckout";
 export class CheckoutStateError extends Error {
     constructor(public status: number, public code: string) { super(code); }
 }
@@ -101,7 +101,7 @@ export async function prepareExistingOrderCheckout(deps: CheckoutDependencies, i
         throw new CheckoutStateError(400, 'checkout_terms_required');
     assertPayable(first);
     const stripe = deps.stripe(mode(first));
-    if (Array.isArray(first.lineItems) && first.lineItems.some((line: any) => !fixedCheckoutLine(line))) {
+    if (Array.isArray(first.lineItems) && first.lineItems.some((line: any) => !isComplimentaryLine(line) && !fixedCheckoutLine(line))) {
         const session = await stripe.checkout.sessions.retrieve(first.checkoutSessionId, { expand: ['payment_intent'] });
         const latest = (await ref.get()).data();
         if (!ownsCheckout(latest, id, String(input.sessionId || '')) || latest.checkoutSessionId !== first.checkoutSessionId || checkoutFingerprint(latest) !== checkoutFingerprint(first))

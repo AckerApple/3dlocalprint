@@ -7,6 +7,8 @@ export type OrderStatus =
   | "unknown";
 
 export type OrderLineItem = {
+  complimentary?: boolean;
+  catalogUnitAmount?: number;
   badgeName?: string;
   priceId: string;
   quantity: number;
@@ -53,6 +55,7 @@ export type OrderRecord = {
   paymentMethod: string;
   cashLedgerEntryId: string;
   ledgerEntryId: string;
+  stripePayoutLedgerEntryId?: string;
   stripeDashboardUrl: string;
   adminOrderUrl: string;
   publicOrderUrl: string;

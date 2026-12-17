@@ -16,6 +16,7 @@ import {
 import { fetchApiWithFallback } from "./api-url.js";
 
 type PublicOrderLineItem = {
+  complimentary?: boolean;
   quantity: number;
   title: string;
   unitAmount: number;
@@ -142,7 +143,7 @@ const OrderDetails = (order: PublicOrderRecord) =>
                   strong(item.title || "Product"),
                   span(`${Math.max(1, Math.round(Number(item.quantity) || 1))} item${item.quantity === 1 ? "" : "s"}`)
                 ),
-                strong(formatMoney(
+                strong(item.complimentary ? "Complimentary" : formatMoney(
                   Math.max(0, Number(item.unitAmount) || 0) * Math.max(1, Number(item.quantity) || 1),
                   item.currency || order.currency
                 ))

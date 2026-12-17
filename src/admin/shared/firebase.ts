@@ -597,6 +597,8 @@ const normalizeOrderLineItems = (items: unknown): OrderLineItem[] =>
         quantity: Math.max(1, Math.round(Number((item as { quantity?: unknown }).quantity) || 1)),
         title,
         unitAmount: Math.max(0, Math.round(Number((item as { unitAmount?: unknown }).unitAmount) || 0)),
+        ...((item as OrderLineItem).complimentary === true && (item as OrderLineItem).unitAmount === 0
+          ? { complimentary:true, catalogUnitAmount:Math.max(0, Number((item as OrderLineItem).catalogUnitAmount) || 0) } : {}),
         currency: String((item as { currency?: unknown }).currency || "").trim().toLowerCase(),
         productId: String((item as { productId?: unknown }).productId || "").trim(),
         variationId: String((item as { variationId?: unknown }).variationId || "").trim(),
@@ -657,6 +659,7 @@ const normalizeOrderRecord = (id: string, data: Record<string, unknown>): OrderR
     paymentMethod: String(data.paymentMethod || "").trim(),
     cashLedgerEntryId: String(data.cashLedgerEntryId || "").trim(),
     ledgerEntryId: String(data.ledgerEntryId || data.cashLedgerEntryId || "").trim(),
+    stripePayoutLedgerEntryId: String(data.stripePayoutLedgerEntryId || "").trim(),
     stripeDashboardUrl: getStripePaymentIntentUrl(paymentIntentId, stripeMode)
       || String(data.stripeDashboardUrl || "").trim(),
     adminOrderUrl: String(data.adminOrderUrl || "").trim(),

@@ -1,3 +1,4 @@
+import { mountCheckoutPrintQr } from "./cart-print-qr.js";
 import { productDetailLink } from "./product-detail-link.js";
 import { checkoutItemTitle } from "./checkout-item-title.js";
 import { checkoutBlockReason, openHostedOrderCheckout } from "./order-checkout-link.js";
@@ -5,6 +6,7 @@ import { isNameBadgeProduct, validateBadgeName } from "./name-badges.js";
 import { loadProducts } from "./admin/shared/firebase.js";
 import { fetchApiWithFallback } from "./api-url.js";
 import type { ProductItem } from "./types/product.js";
+import type { CheckoutTaxBreakdown } from "../firebase-hosting/functions/src/orderTax.js";
 import {
   clearCart,
   loadCart,
@@ -31,6 +33,7 @@ import { Subject } from "taggedjs/js/subject/Subject.class.js";
 import { subscribe } from "taggedjs/js/TagJsTags/subscribe.function.js";
 
 const root = document.getElementById("homeCartRoot");
+if (root) mountCheckoutPrintQr(document.querySelector<HTMLElement>(".home-main-cart > .cart-page-title"));
 const cartRender$ = new Subject<number>(0, (subscription) => {
   subscription.next(0);
 });
@@ -45,7 +48,7 @@ const checkoutToken=shortPayPage?window.location.hash.slice(1):"";
 const buyerCredentials=()=>shortPayPage?{token:checkoutToken}:{orderId,sessionId:orderSessionProof};
 const orderMode=Boolean(orderId)||shortPayPage;
 let cartRequestKey=crypto.randomUUID();
-type OrderCheckoutView={id:string;customerReference?:string;canPay:boolean;canStartCheckout:boolean;stripeMode:string;status:string;paymentStatus:string;currency:string;amountTotal:number;lineItems:Array<{productId:string;variationId:string;badgeName:string;title:string;quantity:number;unitAmount:number;currency:string;imageUrl:string}>};
+type OrderCheckoutView={id:string;customerReference?:string;canPay:boolean;canStartCheckout:boolean;stripeMode:string;status:string;paymentStatus:string;currency:string;amountTotal:number;checkoutTax?:CheckoutTaxBreakdown;lineItems:Array<{productId:string;variationId:string;badgeName:string;title:string;quantity:number;unitAmount:number;currency:string;imageUrl:string;complimentary?:boolean;catalogUnitAmount?:number}>};
 let existingOrder:OrderCheckoutView|null=null;
 let previewGeneration=0;
 const expectedSandbox=()=>orderMode?existingOrder?.stripeMode==="sandbox":localStripeSandboxEngaged;
@@ -192,13 +195,13 @@ const getPrimaryImageUrl = (product: ProductItem) => {
   return String(product?.imageUrl || "").trim();
 };
 
-type CartProductView = ProductItem & { detailUrl?: string };
+type CartProductView = ProductItem & { detailUrl?: string; complimentary?: boolean; catalogUnitAmount?: number };
 
 const getCartViewItems = () => {
   if(orderMode){
     const lines=existingOrder?.lineItems||[];
     const catalog=mapProducts(cartState.products);
-    const productsById=new Map(lines.map((x,i)=>[String(i),{id:String(i),title:x.title,unitAmount:x.unitAmount,currency:x.currency,imageUrl:x.imageUrl,images:[],variations:[],detailUrl:productDetailLink(catalog.get(x.productId))} as unknown as CartProductView]));
+    const productsById=new Map(lines.map((x,i)=>[String(i),{id:String(i),title:x.title,unitAmount:x.unitAmount,currency:x.currency,imageUrl:x.imageUrl,complimentary:x.complimentary===true,catalogUnitAmount:x.catalogUnitAmount,images:[],variations:[],detailUrl:productDetailLink(catalog.get(x.productId))} as unknown as CartProductView]));
     return {productsById,cart:lines.map((x,i)=>({productId:String(i),variationId:"",badgeName:x.badgeName,quantity:x.quantity}))};
   }
   const productsById = mapProducts(cartState.products);
@@ -271,6 +274,10 @@ const startCheckout = async (cart: CartItem[], productsById: Map<string, Product
 };
 
 const verifyOrganization = async () => {
+  const email = cartState.organizationEmail;
+  const certificateNumber = cartState.exemptionCertificateNumber;
+  const stillCurrent = () => cartState.organizationCheckout && email === cartState.organizationEmail
+    && certificateNumber === cartState.exemptionCertificateNumber;
   cartState.organizationVerifyLoading = true;
   cartState.verifiedOrganizationName = "";
   setCheckoutStatus("Verifying organization…");
@@ -283,21 +290,22 @@ const verifyOrganization = async () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          email: cartState.organizationEmail,
-          certificateNumber: cartState.exemptionCertificateNumber,
+          email,
+          certificateNumber,
         }),
       },
     );
     const payload = await response.json().catch(() => ({}));
+    if (!stillCurrent()) return;
     if (!response.ok) throw new Error(payload.error || "Organization could not be verified.");
     cartState.verifiedOrganizationName = String(payload.organizationName || "");
     localStorage.setItem("organizationCheckoutIdentity", JSON.stringify({
-      email: cartState.organizationEmail,
-      certificateNumber: cartState.exemptionCertificateNumber,
+      email,
+      certificateNumber,
     }));
     setCheckoutStatus(`Tax-exempt checkout verified for ${cartState.verifiedOrganizationName}.`);
   } catch (error) {
-    setCheckoutStatus(error instanceof Error ? error.message : "Organization could not be verified.");
+    if (stillCurrent()) setCheckoutStatus(error instanceof Error ? error.message : "Organization could not be verified.");
   } finally {
     cartState.organizationVerifyLoading = false;
     renderCartView();
@@ -365,6 +373,44 @@ const StripeSandboxBadge = () =>
     ? div.class`stripe-sandbox-badge`("stripe sandbox")
     : null;
 
+const CartTotals = () => {
+  const order = () => orderMode ? existingOrder : null;
+  const tax = () => order()?.checkoutTax;
+  const currency = () => order()?.currency || "usd";
+  const known = () => tax()?.status === "calculated" || tax()?.status === "recorded";
+  const itemsAmount = () => {
+    const {cart, productsById} = getCartViewItems();
+    return tax()?.amountItems ?? cart.reduce((sum, item) => {
+      const product = productsById.get(item.productId);
+      if (!product) return sum;
+      const variation = getVariationForCart(product, item.variationId || "");
+      return sum + (variation?.unitAmount ?? product.unitAmount) * item.quantity;
+    }, 0);
+  };
+  return div.class`checkout-totals`(
+    div(_=> `Items subtotal: ${formatPrice(itemsAmount(), currency())}`),
+    _=> tax()?.amountShipping ? div(_=> `Shipping: ${formatPrice(tax()?.amountShipping, currency())}`) : null,
+    _=> known() && tax()?.amountTaxIncluded
+      ? div(_=> `Sales tax included: ${formatPrice(tax()?.amountTaxIncluded, currency())}`) : null,
+    _=> !known() || tax()?.amountTaxAdded || !tax()?.amountTaxIncluded
+      ? div(_=> {
+        const quote = tax();
+        if (known() && quote) return `Sales tax added: ${formatPrice(quote.amountTaxAdded, currency())}${quote.exempt ? " (exempt)" : ""}`;
+        if (!order() && cartState.organizationCheckout && cartState.verifiedOrganizationName)
+          return "Sales tax: Approved exemption on file. Stripe confirms it at checkout.";
+        if (quote?.fixedTotal) return "Sales tax: Included if applicable.";
+        if (quote?.status === "unavailable") return order()?.paymentStatus === "paid"
+          ? "Sales tax breakdown unavailable." : "Sales tax: Not available yet. Confirm in Stripe checkout.";
+        return "Sales tax: Calculated by Stripe after address entry.";
+      }) : null,
+    strong(_=> {
+      const final = known() || tax()?.fixedTotal || order()?.paymentStatus === "paid";
+      const amountTotal = tax()?.amountTotal ?? order()?.amountTotal ?? itemsAmount();
+      return `${final ? "Total" : "Before any added tax"}: ${formatPrice(amountTotal, currency())}`;
+    }),
+  );
+};
+
 const CartLineRow = (item: CartItem, product: CartProductView) => {
   const variation = getVariationForCart(product, item.variationId);
   const title = checkoutItemTitle(product.title, item.badgeName, variation?.label);
@@ -388,7 +434,16 @@ const CartLineRow = (item: CartItem, product: CartProductView) => {
     div.class`home-cart-field home-cart-row-unit`(
       span.class`home-cart-field-label`("Unit price"),
       span.class`home-cart-field-value`(
-        _=> formatPrice(unitAmount, product.currency)
+        product.complimentary
+          ? (Number.isSafeInteger(product.catalogUnitAmount) && (product.catalogUnitAmount ?? 0) > 0
+            ? span.class`home-cart-complimentary-price`(
+              span.class`home-cart-regular-price`.ariaLabel(_=>`Regular unit price: ${formatPrice(product.catalogUnitAmount, product.currency)}`)(
+                _=>formatPrice(product.catalogUnitAmount, product.currency)
+              ),
+              span("Complimentary")
+            )
+            : "Complimentary")
+          : _=>formatPrice(unitAmount, product.currency)
       )
     ),
     div.class`home-cart-field home-cart-row-quantity`(
@@ -445,13 +500,6 @@ const CartContent = () => {
     ];
   }
 
-  const total = orderMode&&existingOrder?existingOrder.amountTotal:cart.reduce((sum, item) => {
-    const product = productsById.get(item.productId);
-    if (!product) return sum;
-    const variation = getVariationForCart(product, item.variationId || "");
-    return sum + (variation?.unitAmount ?? product.unitAmount) * item.quantity;
-  }, 0);
-
   return [
     ...shellItems,
     section.class`home-card home-cart-panel`(
@@ -464,7 +512,7 @@ const CartContent = () => {
         })
       ),
       div.class`home-cart-footer`(
-        strong(_=> `Total: ${formatPrice(total, "usd")}`),
+        CartTotals(),
         p.class`legal-notice`(
           "Checkout opens secure Stripe payment. Stripe processes payment details; 3D Local Print receives order and payment status information, not full card numbers."
         ),

@@ -38,6 +38,7 @@ import type { CustomerRecord } from "../../types/customer.js";
 import type { LedgerEntry } from "../../types/ledger.js";
 
 type CustomOrderDraftItem = {
+  complimentary?: boolean;
   productId: string;
   variationId: string;
   badgeName?: string;
@@ -524,7 +525,8 @@ const openEditOrderModal = (order: OrderRecord) => {
       variationId: String(item.variationId || ""),
       badgeName: item.badgeName || item.title.split(" — Name: ")[1] || "",
       title: item.title,
-      unitAmount: Number(item.unitAmount) || 0,
+      complimentary: item.complimentary === true,
+      unitAmount: Number(item.complimentary ? item.catalogUnitAmount : item.unitAmount) || 0,
       currency: item.currency || order.currency || "usd",
       quantity: Math.max(1, Number(item.quantity) || 1),
       imageUrl: getProductImageUrl(String(item.productId || ""), item.title),
@@ -591,6 +593,10 @@ const createCustomOrder = async (keepOpen = false) => {
     return;
   }
 
+  if (!customOrderDraft.items.some(item => !item.complimentary && item.unitAmount > 0)) {
+    toast.error("Add at least one paid item.");
+    return;
+  }
   try {
     for (const item of customOrderDraft.items) {
       if (customOrderCatalog.some((product) => product.id === item.productId && isNameBadgeProduct(product))) {
@@ -610,23 +616,28 @@ const createCustomOrder = async (keepOpen = false) => {
     const token = await user.getIdToken();
     const isEditing = Boolean(editingCustomOrderId);
     const editedOrderId = editingCustomOrderId;
+    const orderDraft = {
+      customerName: customOrderDraft.customerName,
+      customerEmail: customOrderDraft.customerEmail,
+      orderId: editingCustomOrderId,
+      stripeMode: customOrderStripeMode,
+      cartItems: customOrderDraft.items.map((item) => ({
+        productId: item.productId,
+        variationId: item.variationId,
+        badgeName: item.badgeName || "",
+        quantity: item.quantity,
+        ...(item.complimentary ? {complimentary:true} : {}),
+      })),
+      amountShipping: Math.round((Number(customOrderDraft.amountShipping) || 0) * 100),
+      currency: "usd",
+      sourceUrl: window.location.origin,
+    };
+    const includesComp = customOrderDraft.items.some(item => item.complimentary)
+      || (isEditing && initialCustomOrderFormState && JSON.parse(initialCustomOrderFormState).items.some((item: CustomOrderDraftItem) => item.complimentary));
     const response = await fetch(isEditing ? getUpdateOrderUrl() : getCreateOrderUrl(), {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Idempotency-Key": customOrderRequestKey },
-      body: JSON.stringify({
-        ...customOrderDraft,
-        orderId: editingCustomOrderId,
-        stripeMode: customOrderStripeMode,
-        cartItems: customOrderDraft.items.map((item) => ({
-          productId: item.productId,
-          variationId: item.variationId,
-          badgeName: item.badgeName || "",
-          quantity: item.quantity,
-        })),
-        amountShipping: Math.round((Number(customOrderDraft.amountShipping) || 0) * 100),
-        currency: "usd",
-        sourceUrl: window.location.origin,
-      }),
+      body: JSON.stringify(includesComp ? {feature:"complimentary-lines-v1",orderDraft} : orderDraft),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(String(payload?.error || "Failed to create custom order."));
@@ -653,7 +664,11 @@ const createCustomOrder = async (keepOpen = false) => {
     toast.success(isEditing
       ? payload?.closedOrderUpdated
         ? "Closed order updated. Its status and payment history were preserved."
-        : "Custom order updated. Replacement payment link copied."
+        : payload?.checkoutSessionPreserved
+          ? payload.checkoutExpired
+            ? "Complimentary items saved. The existing payment link is expired."
+            : "Complimentary items saved. The existing checkout link was kept."
+          : "Custom order updated. Checkout link copied."
       : checkoutUrl ? "Custom order created. 🛒 Checkout 🔗 link copied." : "Custom order created.");
     const savedOrderId = String(payload?.orderId || editedOrderId || "");
     if (!keepOpen && savedOrderId) openOrderModal(savedOrderId);
@@ -669,18 +684,32 @@ const getSelectedOrder = () =>
   orders$.find((order) => order.id === selectedOrderId) || null;
 
 const getLinkedLedgerEntry = (order: OrderRecord) => {
-  const explicitId = order.ledgerEntryId || order.cashLedgerEntryId;
-  return ledgerEntries$.value.find((entry: LedgerEntry) =>
-    entry.id === explicitId || entry.orderId === order.id || entry.id === `cash_order_${order.id}`
-  ) || null;
+  const explicitId = order.ledgerEntryId || order.cashLedgerEntryId || `cash_order_${order.id}`;
+  return ledgerEntries$.value.find((entry: LedgerEntry) => entry.id === explicitId) || null;
 };
+
+const relatedLedgerOrders = (entry: LedgerEntry) =>
+  new Set([entry.orderId, ...(entry.orderIds ?? [])].map(id => String(id || "").trim()).filter(Boolean));
+
+const canLinkLedgerCredit = (order: OrderRecord, entry: LedgerEntry) => {
+  const amount = Number(entry.amount);
+  return !["canceled"].includes(order.status) && Number.isSafeInteger(order.amountTotal)
+    && order.amountTotal > 0 && Number.isFinite(amount) && amount > 0
+    && Math.abs(amount - order.amountTotal / 100) < 0.005
+    && ![...relatedLedgerOrders(entry)].some(id => id !== order.id);
+};
+
+const canLinkStripePayout = (order: OrderRecord, entry: LedgerEntry) =>
+  !order.stripePayoutLedgerEntryId && order.stripeMode === "live" && order.currency === "usd"
+  && ["paid", "closed"].includes(order.status) && Boolean(order.paidAt) && Boolean(order.paymentIntentId)
+  && ["posted", "reconciled"].includes(entry.status) && /^stripe\b/i.test(entry.title.trim()) && entry.amount > 0;
 
 const getLedgerPaymentMatches = (order: OrderRecord) => {
   const needle = ledgerPaymentSearch.trim().toLowerCase();
   if (needle.length < 2) return [];
   return ledgerEntries$.value.filter((entry: LedgerEntry) => {
     if ((Number(entry.amount) || 0) <= 0) return false;
-    if (entry.orderId && entry.orderId !== order.id) return false;
+    if ([...relatedLedgerOrders(entry)].some(id => id !== order.id) && !canLinkStripePayout(order, entry)) return false;
     return [entry.id, entry.title, entry.moneyAccountTitle, entry.applicableDate, entry.amount]
       .some((value) => String(value || "").toLowerCase().includes(needle));
   }).slice(0, 12);
@@ -1020,10 +1049,15 @@ const markOrderPaidByCash = async (order: OrderRecord) => {
   }
 };
 
-const linkExistingLedgerPayment = async (order: OrderRecord, requestedLedgerEntryId = "") => {
+const linkExistingLedgerPayment = async (order: OrderRecord, requestedLedgerEntryId = "", stripePayoutId = "") => {
   if (!order?.id || ledgerPaymentLinkLoadingId) return;
   const ledgerEntryId = requestedLedgerEntryId.trim();
   if (!ledgerEntryId || ledgerEntryId === order.ledgerEntryId) return;
+  const entry = ledgerEntries$.value.find((candidate: LedgerEntry) => candidate.id === ledgerEntryId);
+  if (!entry || !(stripePayoutId ? canLinkStripePayout(order, entry) : canLinkLedgerCredit(order, entry))) {
+    toast.error("Select a positive credit matching the gross order total. Net or combined Stripe payouts are reconciled separately.");
+    return;
+  }
   const user = currentAuthUser || firebaseAuth.currentUser;
   if (!user || typeof user.getIdToken !== "function") {
     toast.error("Sign in again to link this payment.");
@@ -1033,14 +1067,21 @@ const linkExistingLedgerPayment = async (order: OrderRecord, requestedLedgerEntr
   refreshOrderModal();
   try {
     const token = await user.getIdToken();
-    const response = await fetch(getLinkOrderLedgerPaymentUrl(), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ orderId: order.id, ledgerEntryId }),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(String(payload?.error || "Failed to link payment."));
-    toast.success(`Linked ledger payment ${ledgerEntryId} to order ${order.id}.`);
+    let response: Response;
+    try {
+      response = await fetch(getLinkOrderLedgerPaymentUrl(), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ orderId: order.id, ledgerEntryId, ...(stripePayoutId ? {stripePayoutId} : {}) }),
+      });
+    } catch {
+      throw new Error("Couldn’t reach the payment-link service. Reload the order to check whether it linked before retrying.");
+    }
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || payload?.ok !== true || payload.orderId !== order.id || payload.ledgerEntryId !== ledgerEntryId || (stripePayoutId && payload.stripePayoutId !== stripePayoutId)) {
+      throw new Error(String(payload?.error || "The payment-link service did not confirm the link. Reload the order before retrying."));
+    }
+    toast.success(stripePayoutId ? "Verified and linked the Stripe payout." : `Linked ledger payment ${ledgerEntryId} to order ${order.id}.`);
   } catch (error) {
     toast.error(error instanceof Error ? error.message : "Failed to link payment.", { duration: 10000 });
   } finally {
@@ -1179,6 +1220,7 @@ const OrderDetailModal = () =>
                                 : span.class`orders-detail-line-title`(item.title),
                               span.class`orders-detail-line-meta`(
                                 `qty ${item.quantity}`,
+                                item.complimentary ? " · Complimentary" : "",
                                 item.productId ? ` · product ${item.productId}` : "",
                                 item.variationId ? ` · option ${item.variationId}` : ""
                               )
@@ -1214,7 +1256,19 @@ const OrderDetailModal = () =>
                 h2.class`orders-detail-section-title`("📒 Payment ledger"),
                 (() => {
                   const linkedEntry = getLinkedLedgerEntry(order);
-                  if (linkedEntry) {
+                  const related = ledgerEntries$.value.filter((entry: LedgerEntry) =>
+                    entry.id !== linkedEntry?.id && relatedLedgerOrders(entry).has(order.id));
+                  const payoutEntry = ledgerEntries$.value.find(entry => entry.id === order.stripePayoutLedgerEntryId);
+                  const payoutLink = payoutEntry ? a.class`orders-detail-link`.href(`../accounting/ledger.html?entry=${encodeURIComponent(payoutEntry.id)}`)(
+                    `Verified Stripe payout · ${formatMoney(payoutEntry.amount * 100, order.currency)}`) : null;
+                  const relatedEntries = related.length ? div.class`orders-detail-lines`(
+                    p.class`orders-meta`("Related ledger entries (not confirmation of payment):"),
+                    related.filter(entry => entry.id !== payoutEntry?.id).map((entry: LedgerEntry) =>
+                      a.class`orders-detail-link`.href(`../accounting/ledger.html?entry=${encodeURIComponent(entry.id)}`)(
+                        `${entry.title} · ${formatMoney(entry.amount * 100, order.currency)}`
+                      ).key(entry.id))
+                  ) : null;
+                  if (linkedEntry && (payoutEntry || order.stripeMode !== "live" || !order.paymentIntentId)) {
                     const href = `../accounting/ledger.html?entry=${encodeURIComponent(linkedEntry.id)}`;
                     return div(
                       div.class`orders-detail-item`(
@@ -1223,12 +1277,16 @@ const OrderDetailModal = () =>
                           `${linkedEntry.title} · ${formatMoney(linkedEntry.amount * 100, order.currency)}`
                         )
                       ),
-                      div.class`orders-detail-actions`(a.class`ghost-button`.href(href)("Open ledger payment"))
+                      div.class`orders-detail-actions`(a.class`ghost-button`.href(href)("Open ledger payment")),
+                      payoutLink, relatedEntries
                     );
                   }
                   const matches = getLedgerPaymentMatches(order);
                   return div(
-                    p.class`orders-meta`("No ledger payment is linked. Search by payment title, ID, account, date, or amount."),
+                    linkedEntry ? a.class`orders-detail-link`.href(`../accounting/ledger.html?entry=${encodeURIComponent(linkedEntry.id)}`)("Open linked ledger payment")
+                      : p.class`orders-meta`("Link an exact payment credit or verify a posted Stripe payout."),
+                    payoutLink,
+                    relatedEntries,
                     input.class`manufacturer-input`.type`search`.placeholder`Search existing ledger payments`
                       .value(_=> ledgerPaymentSearch)
                       .onInput((event) => {
@@ -1244,9 +1302,18 @@ const OrderDetailModal = () =>
                                     span.class`orders-detail-line-title`(entry.title || entry.id),
                                     span.class`orders-detail-line-meta`(`${formatMoney(entry.amount * 100, order.currency)} · ${entry.applicableDate} · ${entry.moneyAccountTitle} · ${entry.id}`)
                                   ),
-                                  button.type`button`.class`ghost-button`
-                                    .disabled(_=> ledgerPaymentLinkLoadingId === order.id)
-                                    .onClick(() => linkExistingLedgerPayment(order, entry.id))("Link payment")
+                                  canLinkStripePayout(order, entry)
+                                    ? button.type`button`.class`ghost-button`
+                                        .disabled(_=> ledgerPaymentLinkLoadingId === order.id)
+                                        .onClick(() => {
+                                          const payoutId = window.prompt("Enter the payout ID from Stripe (po_…). Stripe must confirm this order is in that payout.")?.trim();
+                                          if (payoutId) void linkExistingLedgerPayment(order, entry.id, payoutId);
+                                        })("Verify & link Stripe payout")
+                                    : canLinkLedgerCredit(order, entry)
+                                    ? button.type`button`.class`ghost-button`
+                                        .disabled(_=> ledgerPaymentLinkLoadingId === order.id)
+                                        .onClick(() => linkExistingLedgerPayment(order, entry.id))("Link payment")
+                                    : span.class`orders-detail-line-meta`("Amount doesn’t match gross total. Reconcile separately.")
                                 ).key(entry.id)
                               )
                             : p.class`orders-meta`("No matching unlinked credit payments found.")
@@ -1464,7 +1531,7 @@ const clearCustomOrderCustomer = () => {
 const addCustomOrderItem = (product: ProductItem, variationId = "") => {
   const variation = (product.variations || []).find((item) => item.id === variationId);
   const existing = customOrderDraft.items.find((item) =>
-    item.productId === product.id && item.variationId === variationId
+    item.productId === product.id && item.variationId === variationId && !item.complimentary
   );
   if (existing && !isNameBadgeProduct(product)) {
     existing.quantity = Math.min(99, existing.quantity + 1);
@@ -1488,6 +1555,16 @@ const updateCustomOrderItemQuantity = (index: number, value: unknown) => {
   item.quantity = Math.max(1, Math.min(99999, Math.round(Number(value) || 1)));
   refreshOrderModal();
 };
+
+const setCustomOrderItemComplimentary = (index: number, complimentary: boolean) => {
+  const item = customOrderDraft.items[index];
+  if (!item || item.productId === "checkout-test-1usd" || editingCustomOrderStatus === "closed") return;
+  item.complimentary = complimentary;
+  refreshOrderModal();
+};
+
+const customOrderItemsSubtotal = () => customOrderDraft.items.reduce((sum, item) =>
+  sum + (item.complimentary ? 0 : item.unitAmount * item.quantity), 0);
 
 const isCustomOrderBadgeItem = (item: CustomOrderDraftItem) =>
   Boolean(item.badgeName) || customOrderCatalog.some((product) =>
@@ -1628,7 +1705,9 @@ const CreateOrderModal = () =>
                       : null,
                     div(
                       span.class`orders-detail-line-title`(item.title),
-                      span.class`orders-detail-line-meta`(`${formatMoney(item.unitAmount, item.currency)} each`)
+                      span.class`orders-detail-line-meta`(_=> item.complimentary
+                        ? `Complimentary · normally ${formatMoney(item.unitAmount, item.currency)} each`
+                        : `${formatMoney(item.unitAmount, item.currency)} each`)
                     )
                   ),
                   div.class`custom-order-item-controls`(
@@ -1638,6 +1717,14 @@ const CreateOrderModal = () =>
                           input.class`manufacturer-input`.type`text`.attr("maxlength", "15").attr("required", "").placeholder`One name only`
                             .value(() => item.badgeName || "")
                             .onInput((event) => { item.badgeName = event.target.value; })()
+                        ) : null,
+                    editingCustomOrderStatus !== "closed" && item.productId !== "checkout-test-1usd"
+                      ? label.class`custom-order-comp-field`(
+                          input.type`checkbox`.attr("aria-label", `Complimentary (free): ${item.title}, row ${index + 1}`)
+                            .checked(_=> Boolean(item.complimentary))
+                            .disabled(_=> createOrderLoading)
+                            .onChange((event) => setCustomOrderItemComplimentary(index, event.target.checked))(),
+                          span("Complimentary")
                         ) : null,
                     label.class`custom-order-quantity-field`(
                       span("qty"),
@@ -1653,6 +1740,9 @@ const CreateOrderModal = () =>
               )
             )
           : p.class`orders-meta`("Search the catalog and add at least one product."),
+        _=> customOrderDraft.items.length ? p.class`orders-meta`(
+          _=> `Items subtotal: ${formatMoney(customOrderItemsSubtotal(), customOrderDraft.items[0]?.currency || "usd")} (before shipping and any added tax)`
+        ) : null,
         _=> customOrderDraft.items.some(isCustomOrderBadgeItem)
           ? button.type`button`.class`ghost-button`.onClick(addCustomOrderBadgeName)("+ Add another name")
           : null
@@ -1690,7 +1780,7 @@ const CreateOrderModal = () =>
           .attr("data-pin-save", "true")
           .attr("title", "Hold Shift while clicking to save and keep this modal open")
           .disabled(_=> createOrderLoading)
-          .onClick((event) => createCustomOrder(Boolean(event.shiftKey)))(
+          .onClick((event) => createCustomOrder(Boolean(event?.shiftKey)))(
           _=> createOrderLoading
             ? editingCustomOrderId ? "Updating order..." : "Creating payment link..."
             : editingCustomOrderId

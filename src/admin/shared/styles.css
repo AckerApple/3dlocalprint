@@ -2460,6 +2460,18 @@ body.site-local > .home-main:not(.home-main-cart) {
   line-height: 1.2;
 }
 
+.home-cart-complimentary-price {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 0.4rem;
+}
+
+.home-cart-regular-price {
+  text-decoration: line-through;
+  white-space: nowrap;
+}
+
 .home-cart-qty-input {
   width: 96px;
   border: 1px solid var(--border);
@@ -2478,6 +2490,13 @@ body.site-local > .home-main:not(.home-main-cart) {
   gap: 10px;
   padding-top: 8px;
 }
+
+.checkout-totals {
+  display: grid;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.checkout-totals strong { margin-top: 3px; }
 
 .home-cart-actions {
   display: flex;
@@ -2789,6 +2808,43 @@ body.site-local > .home-main:not(.home-main-cart) {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+}
+
+/* Shared checkout QR is printed, never shown on screen. */
+.checkout-print-qr { display: none; }
+@media print {
+  .checkout-print-page .home-hero,
+  .checkout-print-page .home-footer,
+  .checkout-print-page .home-cart-actions,
+  .checkout-print-page .home-cart-footer .legal-notice,
+  .checkout-print-page .home-cart-footer .legal-checkbox-row,
+  .checkout-print-page .home-cart-footer [role="status"],
+  .checkout-print-page .embedded-checkout-shell,
+  .checkout-print-page .organization-checkout-box { display: none !important; }
+  body.checkout-print-page { display: block; min-height: 0; }
+  .checkout-print-page .home-main-cart { display: block; width: auto; padding: 0; }
+  .checkout-print-page .home-grid { display: block; }
+  .checkout-print-page .stripe-sandbox-badge { display: none !important; }
+  .checkout-print-page .home-cart-row { break-inside: avoid; }
+  .cart-page-title-with-print-qr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 6mm;
+    break-inside: avoid;
+    margin-bottom: 3mm;
+  }
+  .cart-page-title-with-print-qr h1 { background: none; color: #111; }
+  .checkout-print-qr {
+    display: grid;
+    justify-items: center;
+    gap: 1mm;
+    min-width: 33mm;
+    color: #000;
+    text-align: center;
+    font: 8pt/1.25 sans-serif;
+  }
+  .checkout-print-qr svg { display: block; width: 33mm; height: 33mm; }
 }
 
 .print-link-title {
@@ -4605,6 +4661,14 @@ body.site-local > .home-main:not(.home-main-cart) {
   gap: 8px;
 }
 
+.custom-order-comp-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
 .custom-order-quantity-field {
   font-size: 0.8rem;
   font-weight: 700;
@@ -4628,6 +4692,7 @@ body.site-local > .home-main:not(.home-main-cart) {
 
   .custom-order-item-controls {
     justify-content: flex-end;
+    flex-wrap: wrap;
   }
 }
 
@@ -5874,7 +5939,7 @@ label:has(> input[type="checkbox"]) > input[type="checkbox"] {
 /* Badge names need their own readable field, separate from copy counts/actions. */
 .custom-order-badge-row .custom-order-item-controls {
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) auto auto;
+  grid-template-columns: minmax(150px, 1fr) auto auto auto;
   gap: 12px;
   width: 100%;
 }

@@ -1,4 +1,5 @@
-import { fixedCheckoutLine } from "./fixedCheckout";
+import { fixedCheckoutLine, isComplimentaryLine, hasValidCheckoutUnitAmount } from "./fixedCheckout";
+import { stripeCheckoutTaxBreakdown, type CheckoutTaxBreakdown } from "./orderTax";
 import { createHash, timingSafeEqual } from "node:crypto";
 export function ownsCheckout(order: any, orderId: string, sessionId: string) {
     if (!/^custom_[a-f0-9]{32}$/.test(orderId) || !/^cs_(live|test)_[A-Za-z0-9]{16,200}$/.test(sessionId) || order?.orderType !== "custom_order")
@@ -7,7 +8,8 @@ export function ownsCheckout(order: any, orderId: string, sessionId: string) {
     return typeof order.checkoutSessionId === "string" && timingSafeEqual(digest(order.checkoutLinkSessionId || order.checkoutSessionId), digest(sessionId));
 }
 export function publicProductImage(product: any): string {
-    if (!product || product.active === false || product.catalogVisible === false)
+    // Unlisted products can still have public detail pages and catalog photos.
+    if (!product || product.active === false)
         return "";
     const urls = [...(Array.isArray(product.images) ? product.images.map((x: any) => x?.imageUrl) : []), product.imageUrl];
     for (const raw of urls) {
@@ -27,11 +29,16 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
     const lines = Array.isArray(order.lineItems) ? order.lineItems : [];
     const currency = String(order.currency || "");
     const shipping = Number(order.amountShipping || 0);
-    if (!lines.length || !Number.isSafeInteger(shipping) || shipping < 0 || lines.some((x: any) => !Number.isSafeInteger(x.quantity) || x.quantity < 1 || !Number.isSafeInteger(x.unitAmount) || x.unitAmount < 1 || (x.currency && x.currency !== currency)))
+    const billable = lines.filter((x: any) => !isComplimentaryLine(x));
+    if (!billable.length || !Number.isSafeInteger(shipping) || shipping < 0 || lines.some((x: any) => !Number.isSafeInteger(x.quantity) || x.quantity < 1 || !hasValidCheckoutUnitAmount(x) || (x.currency && x.currency !== currency)))
         throw Error("order_checkout_invalid");
     const subtotal = lines.reduce((sum: number, x: any) => sum + x.quantity * x.unitAmount, 0);
     const total = Number(order.amountTotal);
-    if (!Number.isSafeInteger(total) || total !== subtotal + shipping + (lines.every(fixedCheckoutLine) ? 0 : Number(order.amountTax || 0)))
+    const storedTax = Number(order.amountTax || 0);
+    const fixedTotal = billable.every(fixedCheckoutLine);
+    const storedAddedTax = total - subtotal - shipping;
+    if (!Number.isSafeInteger(subtotal + shipping) || !Number.isSafeInteger(total) || !Number.isSafeInteger(storedTax)
+        || storedTax < 0 || storedAddedTax < 0 || storedAddedTax > storedTax || (fixedTotal && storedAddedTax !== 0))
         throw Error("order_checkout_invalid");
     const mode = order.stripeMode;
     if (!["live", "sandbox"].includes(mode) || session.id !== order.checkoutSessionId || session.livemode !== (mode === "live") || session.client_reference_id !== orderId || session.metadata?.orderId !== orderId)
@@ -42,8 +49,22 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
         : session.status === "complete" || ["processing", "requires_capture"].includes(intentStatus) ? "processing"
         : session.status === "expired" ? "expired" : session.payment_status === "unpaid" ? "unpaid" : "unknown";
     const canPay = storedStatus === "checkout_created" && paymentStatus === "unpaid" && session.status === "open";
-    if (canPay && (session.amount_total !== total || session.currency !== currency))
+    const calculated = stripeCheckoutTaxBreakdown(session, subtotal, shipping, currency, fixedTotal);
+    // Don't relax the agreed-price guard unless Stripe proves the entire
+    // difference is tax. Fixed-price checkout still requires the exact total.
+    if (canPay && (session.currency !== currency || (session.amount_total !== total
+        && (fixedTotal || !calculated || calculated.amountTotal < total))))
         throw Error("order_checkout_mismatch");
+    const useQuote = Boolean(calculated && (canPay || paymentStatus === "processing"
+        || (paymentStatus === "paid" && (calculated.amountTotal === total
+            || (storedStatus === "checkout_created" && !order.paidAt && session.payment_status === "paid")))));
+    const recorded = paymentStatus === "paid" && storedTax > 0;
+    const checkoutTax: CheckoutTaxBreakdown = useQuote && calculated ? calculated : {
+        status: recorded ? "recorded" : session.automatic_tax?.status === "failed" || paymentStatus === "paid" ? "unavailable" : "pending",
+        amountItems: subtotal, amountShipping: shipping, amountTotal: total,
+        amountTaxAdded: recorded ? storedAddedTax : 0, amountTaxIncluded: recorded ? storedTax - storedAddedTax : 0,
+        fixedTotal, exempt: false,
+    };
     const canContinueHosted = canPay && !order.checkoutTransition && (session.ui_mode == null || session.ui_mode === "hosted")
         && (session.payment_intent == null || ["requires_payment_method", "requires_confirmation"].includes(intentStatus));
     let checkoutUrl = "";
@@ -55,9 +76,13 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
     }
     // Non-fixed items keep their existing Stripe-hosted tax/pricing policy. Only
     // fixed orders may migrate to the embedded, tax-inclusive session.
-    const canStartCheckout = lines.every(fixedCheckoutLine)
+    const canStartCheckout = fixedTotal
         ? storedStatus === "checkout_created" && !order.checkoutTransition && ["unpaid", "expired"].includes(paymentStatus)
         : Boolean(checkoutUrl);
-    return { id: orderId, customerReference: String(order.customerReference || ""), status: storedStatus, paymentStatus, canPay, canStartCheckout, checkoutUrl, stripeMode: mode, livemode: mode === "live", currency, amountSubtotal: subtotal, amountShipping: shipping, amountTax: Number(order.amountTax || 0), amountTotal: total,
-        lineItems: lines.map((x: any) => ({ productId: String(x.productId || ""), variationId: String(x.variationId || ""), title: String(x.title || ""), badgeName: String(x.badgeName || ""), quantity: x.quantity, unitAmount: x.unitAmount, currency, imageUrl: publicProductImage(products.get(x.productId)) })) };
+    return { id: orderId, customerReference: String(order.customerReference || ""), status: storedStatus, paymentStatus, canPay, canStartCheckout, checkoutUrl, stripeMode: mode, livemode: mode === "live", currency, amountSubtotal: subtotal, amountShipping: shipping, amountTax: storedTax, amountTotal: total, checkoutTax,
+        lineItems: lines.map((x: any) => ({ productId: String(x.productId || ""), variationId: String(x.variationId || ""), title: String(x.title || ""), badgeName: String(x.badgeName || ""), quantity: x.quantity, unitAmount: x.unitAmount, ...(isComplimentaryLine(x) ? {
+            complimentary: true,
+            ...(Number.isSafeInteger(x.catalogUnitAmount) && x.catalogUnitAmount > 0
+                ? {catalogUnitAmount: x.catalogUnitAmount} : {}),
+        } : {}), currency, imageUrl: publicProductImage(products.get(x.productId)) })) };
 }

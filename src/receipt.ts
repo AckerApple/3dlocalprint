@@ -27,6 +27,7 @@ let receiptEmail = "";
 let receiptPhase = "loading";
 let receiptMessage = "Loading receipt details…";
 type ReceiptLineItem = {
+  complimentary?: boolean;
   productId?: string;
   title?: string;
   quantity?: number;
@@ -189,7 +190,7 @@ const ReceiptItems = (order: ReceiptOrderSummary | null) => {
       items.map((item, index) =>
         div.class`public-order-line`(
           lineLabel(item),
-          strong(formatMoney(lineTotal(item), String(item.currency || currency)))
+          strong(item.complimentary ? "Complimentary" : formatMoney(lineTotal(item), String(item.currency || currency)))
         ).key(`${item.title || "item"}-${index}`)
       )
     ),

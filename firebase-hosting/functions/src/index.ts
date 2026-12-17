@@ -1,8 +1,8 @@
 import { deliverPaymentNotifications } from "./paymentNotifications";
 import { stripeTaxBehavior, taxPresentation } from "./orderTax";
-import { FIXED_TEST_PRODUCT_ID, fixedCheckoutLine } from "./fixedCheckout";
+import { FIXED_TEST_PRODUCT_ID, fixedCheckoutLine, isComplimentaryLine, hasValidCheckoutUnitAmount } from "./fixedCheckout";
 import { CheckoutLinkError, checkoutRateLimit, manageCheckoutLink, resolveCheckoutToken } from "./checkoutLinks";
-import {CheckoutStateError,prepareExistingOrderCheckout,retireExistingOrderCheckout,beginCheckoutTransition,releaseCheckoutTransition,expireUnpaidCheckout,checkoutFingerprint} from "./orderCheckoutService";
+import {CheckoutStateError,prepareExistingOrderCheckout,retireExistingOrderCheckout,beginCheckoutTransition,releaseCheckoutTransition,expireUnpaidCheckout,checkoutFingerprint,assertOrderSession} from "./orderCheckoutService";
 import { ownsCheckout, publicOrderCheckout } from "./orderCheckoutSupport";
 import { IntegrationError, integrationAllowsProduct, parseIntegrationToken, verifyIntegrationGrant, buildIntegrationGrant, assertIntegrationOrder, reserveIntegrationOrder, integrationSummary, validEditOrderId, type IntegrationScope, type IntegrationGrant } from "./orderIntegrationSupport";
 import { customOrderRequestId, customerCollection, verifiedCustomerName, assertCurrentPaidSession, decodeOrderImage } from "./customOrderSupport";
@@ -42,6 +42,7 @@ const ALLOWED_CORS_ORIGINS = [
 ];
 
 type CheckoutCartItem = {
+  complimentary?: boolean;
   badgeName?: string;
   quantity: number;
   productId: string;
@@ -110,6 +111,8 @@ type ProductItem = {
 };
 
 type CheckoutLineItem = {
+  complimentary?: true;
+  catalogUnitAmount?: number;
   badgeName?: string;
   productId: string;
   variationId: string;
@@ -1264,6 +1267,7 @@ function normalizeNotificationLineItems(items: unknown, currency = "usd"): Check
         quantity,
         title: String(raw.title || raw.description || "Product").trim() || "Product",
         unitAmount: Math.max(0, Math.round(Number(raw.unitAmount) || 0)),
+        ...(isComplimentaryLine(raw) ? {complimentary:true as const} : {}),
         currency: String(raw.currency || currency || "usd").trim().toLowerCase() || "usd",
       });
       return acc;
@@ -1393,11 +1397,16 @@ function sendSmtpMail({
   });
 }
 
-function normalizeCheckoutCartItems(items: CheckoutCartItem[], maxQuantity = 99): CheckoutCartItem[] {
+function normalizeCheckoutCartItems(items: CheckoutCartItem[], maxQuantity = 99, allowComplimentary = false): CheckoutCartItem[] {
+  for (const item of items) {
+    if (item?.complimentary !== undefined && (!allowComplimentary || typeof item.complimentary !== "boolean"))
+      throw new CheckoutStateError(400, "Only an admin can mark a custom-order item complimentary.");
+  }
   return items.map((item) => ({
     productId: String(item.productId || "").trim(),
     variationId: String(item.variationId || "").trim(),
     badgeName: String(item.badgeName || "").trim(),
+    ...(item.complimentary === true ? {complimentary: true} : {}),
     quantity: Math.max(1, Math.min(maxQuantity, Math.round(Number(item.quantity) || 1))),
   }));
 }
@@ -1474,13 +1483,17 @@ function resolveCheckoutLineItems(
       throw new Error(`Product price is unavailable: ${product.title}`);
     }
 
+    if (cartItem.complimentary && product.id === FIXED_TEST_PRODUCT_ID)
+      throw new CheckoutStateError(400, "The dedicated checkout-test product cannot be complimentary.");
+
     return {
+      ...(cartItem.complimentary ? {complimentary: true as const, catalogUnitAmount: unitAmount} : {}),
       productId: product.id,
       variationId: variation?.id || "",
       quantity: cartItem.quantity,
       badgeName,
       title: (variation ? `${product.title} (${variation.label})` : product.title) + (badgeName ? ` — Name: ${badgeName}` : ""),
-      unitAmount,
+      unitAmount: cartItem.complimentary ? 0 : unitAmount,
       currency: product.currency,
     };
   });
@@ -1493,10 +1506,26 @@ function resolveEditableCheckoutLineItems(
   existingCurrency = "usd",
 ): CheckoutLineItem[] {
   const storedItems = Array.isArray(existingItems) ? existingItems : [];
+  // Comp edits use frozen paid lines, never today's catalog price. Consume
+  // matching rows once so quantities, repeated products and options stay distinct.
+  const used = new Set<number>();
+  const compEdit = cartItems.some(item => item.complimentary) || storedItems.some(isComplimentaryLine);
+  const key = (item: any) => JSON.stringify([String(item.productId || "").trim(),
+    String(item.variationId || "").trim(), String(item.badgeName || String(item.title || "").split(" — Name: ")[1] || "").trim(),
+    item.quantity, item.complimentary === true]);
   return cartItems.map((cartItem) => {
+    const match = compEdit ? storedItems.findIndex((stored, i) => stored && !used.has(i)
+      && key(stored) === key(cartItem) && hasValidCheckoutUnitAmount(stored)
+      && typeof stored.title === "string" && stored.title.trim()) : -1;
+    if (match >= 0) {
+      used.add(match);
+      return storedItems[match] as CheckoutLineItem;
+    }
     try {
       return resolveCheckoutLineItems([cartItem], productsById)[0];
     } catch (catalogError) {
+      // New complimentary lines must resolve to an active trusted catalog SKU.
+      if (cartItem.complimentary || catalogError instanceof CheckoutStateError) throw catalogError;
       // An existing order must never bypass current badge validation.
       if (productsById.get(cartItem.productId)?.slug === "custom-name-badges") throw catalogError;
       const storedItem = storedItems.find((item) => {
@@ -1508,7 +1537,7 @@ function resolveEditableCheckoutLineItems(
       }) as Record<string, unknown> | undefined;
       const title = String(storedItem?.title || "").trim();
       const unitAmount = Math.max(0, Math.round(Number(storedItem?.unitAmount) || 0));
-      if (!storedItem || !title || unitAmount <= 0) throw catalogError;
+      if (!storedItem || !title || unitAmount <= 0 || storedItem.complimentary === true) throw catalogError;
       return {
         productId: cartItem.productId,
         variationId: String(cartItem.variationId || "").trim(),
@@ -2922,16 +2951,23 @@ export const downloadOrganizationCertificate = onRequest(
   },
 );
 
+function billableCustomOrderLines(lines: CheckoutLineItem[]): CheckoutLineItem[] {
+  const billable = lines.filter(line => !isComplimentaryLine(line));
+  if (!billable.length) throw new CheckoutStateError(400, "Add at least one paid item to create a payable order.");
+  return billable;
+}
+
 function existingOrderCheckoutDependencies() {
   return {db:getAdminDb(),stripe:getStripeClientForMode,parameters:(id:string,order:any):Stripe.Checkout.SessionCreateParams=>{
     // Frozen agreed amounts; only public preview images come from the current catalog.
     const lines=order.lineItems as any[];
-    if(!Array.isArray(lines)||!lines.length||!lines.every(fixedCheckoutLine))throw new CheckoutStateError(409,"Only fixed-total badges and the dedicated $1 checkout-test product support this checkout.");
+    const billable = Array.isArray(lines) ? billableCustomOrderLines(lines) : [];
+    if(!billable.length||!billable.every(fixedCheckoutLine))throw new CheckoutStateError(409,"Only fixed-total badges and the dedicated $1 checkout-test product support this checkout.");
     const subtotal=lines.reduce((sum:number,x:any)=>sum+x.quantity*x.unitAmount,0);
-    if(!lines.length||lines.some(x=>!Number.isSafeInteger(x.quantity)||x.quantity<1||!Number.isSafeInteger(x.unitAmount)||x.unitAmount<1||x.currency!==order.currency||(x.badgeName&&Array.from(x.badgeName).length>15))||subtotal!==order.amountSubtotal||subtotal+Number(order.amountShipping||0)!==order.amountTotal)throw new CheckoutStateError(409,"order_agreed_amount_invalid");
+    if(!lines.length||lines.some(x=>!Number.isSafeInteger(x.quantity)||x.quantity<1||!hasValidCheckoutUnitAmount(x)||x.currency!==order.currency||(x.badgeName&&Array.from(x.badgeName).length>15))||subtotal!==order.amountSubtotal||subtotal+Number(order.amountShipping||0)!==order.amountTotal)throw new CheckoutStateError(409,"order_agreed_amount_invalid");
     return {mode:"payment",ui_mode:"embedded",return_url:`${PUBLIC_SITE_ORIGIN}/receipt.html?order_id=${id}&session_id={CHECKOUT_SESSION_ID}`,client_reference_id:id,
       ...customerCollection(String(order.customerEmail||"")),
-      line_items:lines.map(x=>({quantity:x.quantity,price_data:{currency:order.currency,unit_amount:x.unitAmount,tax_behavior:"inclusive",product_data:{name:x.title,metadata:{productId:x.productId||"",variationId:x.variationId||"",badgeName:x.badgeName||"",orderId:id}}}})),
+      line_items:billable.map(x=>({quantity:x.quantity,price_data:{currency:order.currency,unit_amount:x.unitAmount,tax_behavior:"inclusive",product_data:{name:x.title,metadata:{productId:x.productId||"",variationId:x.variationId||"",badgeName:x.badgeName||"",orderId:id}}}})),
       ...(order.amountShipping?{shipping_options:[{shipping_rate_data:{type:"fixed_amount",fixed_amount:{amount:order.amountShipping,currency:order.currency},display_name:"Shipping",tax_behavior:"inclusive"}}]}:{}),
       automatic_tax:{enabled:true},allow_promotion_codes:false,billing_address_collection:"required",metadata:{orderId:id,orderType:CUSTOM_ORDER_TYPE},payment_intent_data:{metadata:{orderId:id,orderType:CUSTOM_ORDER_TYPE}}};
   }};
@@ -3118,7 +3154,17 @@ export const createCheckoutSession = onRequest(
 );
 
 // Both web-admin and scoped laptop requests use the same validated creation service.
-async function createUnpaidCustomOrder(request: {body: any; header: (name: string) => string | undefined}, requestedByAdminEmail: string, integration?: IntegrationGrant & {id: string}, embedded = false) {
+// Deliberately do not place cartItems/orderId at the top level of a comp
+// request: an older Functions revision must reject it, not charge catalog price.
+function unpackAdminOrderDraft(body: any) {
+  if (body?.feature === undefined) return {draft:body, complimentaryAware:false};
+  if (body.feature !== "complimentary-lines-v1" || Object.keys(body).some(key => !["feature","orderDraft"].includes(key))
+    || !body.orderDraft || typeof body.orderDraft !== "object" || Array.isArray(body.orderDraft))
+    throw new CheckoutStateError(400,"Unsupported custom order edit format. Reload the order editor.");
+  return {draft:body.orderDraft, complimentaryAware:true};
+}
+
+async function createUnpaidCustomOrder(request: {body: any; header: (name: string) => string | undefined}, requestedByAdminEmail: string, integration?: IntegrationGrant & {id: string}, embedded = false, complimentaryAware = false) {
       const customerName = normalizeString(request.body?.customerName, 160);
       const customerEmail = normalizeEmail(normalizeString(request.body?.customerEmail, 254));
       const amountShipping = Math.max(0, Math.round(Number(request.body?.amountShipping) || 0));
@@ -3127,10 +3173,11 @@ async function createUnpaidCustomOrder(request: {body: any; header: (name: strin
       if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) throw new Error("invalid_customer_email");
       const cartItems = normalizeCheckoutCartItems(
         Array.isArray(request.body?.cartItems) ? request.body.cartItems : [],
-        99999,
+        99999, !integration && !embedded && complimentaryAware,
       );
       if (!cartItems.length) throw new Error("custom_order_items_required");
       const lineItems = resolveCheckoutLineItems(cartItems, await loadProductCatalog());
+      const billable = billableCustomOrderLines(lineItems);
       const currencies = new Set(lineItems.map((item) => item.currency));
       if (currencies.size !== 1) throw new Error("custom_order_currency_mismatch");
       const currency = lineItems[0].currency;
@@ -3187,7 +3234,7 @@ async function createUnpaidCustomOrder(request: {body: any; header: (name: strin
         ...(embedded ? {ui_mode:"embedded" as const,return_url:successUrl} : {success_url:successUrl,cancel_url:`${PUBLIC_SITE_ORIGIN}/products.html`}),
         client_reference_id: orderId,
         ...customerCollection(customerEmail),
-        line_items: lineItems.map((item) => ({
+        line_items: billable.map((item) => ({
           price_data: {
             currency,
             unit_amount: item.unitAmount,
@@ -3272,12 +3319,15 @@ export const createCustomOrder = onRequest(
 
     try {
       const requestedByAdminEmail = await requireAdmin(request);
-      const result = await createUnpaidCustomOrder(request, requestedByAdminEmail);
+      const {draft, complimentaryAware} = unpackAdminOrderDraft(request.body);
+      const result = await createUnpaidCustomOrder({body:draft,header:request.header.bind(request)}, requestedByAdminEmail, undefined, false, complimentaryAware);
       response.status(200).json(result);
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       logger.error("createCustomOrder failed", error);
-      if (["order_request_key_required", "order_request_conflict", "invalid_customer_email"].includes(message)) {
+      if (error instanceof CheckoutStateError) {
+        response.status(error.status).json({error:error.code});
+      } else if (["order_request_key_required", "order_request_conflict", "invalid_customer_email"].includes(message)) {
         response.status(message === "order_request_conflict" ? 409 : 400).json({error: message});
       } else if (message === "missing_auth_token") {
         response.status(401).json({ error: "Sign in required." });
@@ -3309,13 +3359,13 @@ function assertEditTarget(grant: Pick<IntegrationGrant,"editOrderId"|"allowedMod
   if (!validEditOrderId(id) || id !== grant.editOrderId || !order || order.orderType !== CUSTOM_ORDER_TYPE) {
     throw new IntegrationError(404,"integration_order_not_found");
   }
-  if (order.status !== "checkout_created" || order.paidAt || !order.checkoutSessionId ||
+  if (order.status !== "checkout_created" || order.paidAt || !order.checkoutSessionId || order.lineItems?.some(isComplimentaryLine) ||
       !grant.allowedModes.includes(order.stripeMode) || order.currency !== "usd") {
     throw new IntegrationError(409,"integration_order_not_editable");
   }
 }
 
-async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEmail: string, scoped?: ScopedEditGrant) {
+async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEmail: string, scoped?: ScopedEditGrant, complimentaryAware = false) {
     let editLock:any;let replacementStarted=false;
     try {
       const updateRequestId = customOrderRequestId(scoped ? "integration-edit:"+scoped.id : requestedByAdminEmail, key);
@@ -3340,21 +3390,24 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
         amountShipping=Number(existing.amountShipping || 0);
       }
       const editDigest=createHash("sha256").update(JSON.stringify(body)).digest("hex");
-      if(existing.lastCheckoutEditRequest===updateRequestId){if(existing.lastCheckoutEditDigest!==editDigest)throw new CheckoutStateError(409,"order_request_conflict");const saved=existing.replacedByOrderId?(await getAdminDb().collection("orders").doc(existing.replacedByOrderId).get()).data()||existing:existing;return {ok:true,orderId:saved.id||orderId,checkoutSessionId:saved.checkoutSessionId,checkoutLinkSessionId:saved.checkoutLinkSessionId,checkoutUrl:saved.checkoutUrl||"",stripeMode:saved.stripeMode};}
+      if(existing.lastCheckoutEditRequest===updateRequestId){if(existing.lastCheckoutEditDigest!==editDigest)throw new CheckoutStateError(409,"order_request_conflict");const saved=existing.replacedByOrderId?(await getAdminDb().collection("orders").doc(existing.replacedByOrderId).get()).data()||existing:existing;return {ok:true,orderId:saved.id||orderId,checkoutSessionId:saved.checkoutSessionId,checkoutLinkSessionId:saved.checkoutLinkSessionId,checkoutUrl:saved.checkoutUrl||"",stripeMode:saved.stripeMode,checkoutSessionPreserved:saved.lastCheckoutEditPreservedSession===true};}
 
       if (scoped && (scoped.orderCount !== 0 || scoped.editOrderVersion !== scopedEditVersion(existing))) {
         throw new IntegrationError(409,"integration_edit_order_changed");
       }
       if (!["checkout_created", "closed"].includes(existingStatus)) throw new Error("custom_order_not_editable");
+      if (!complimentaryAware && existing.lineItems?.some(isComplimentaryLine))
+        throw new CheckoutStateError(409, "Reload the order editor to safely edit an order with complimentary items.");
 
       const cartItems = normalizeCheckoutCartItems(
         Array.isArray(body?.cartItems) ? body.cartItems : [],
-        99999,
+        99999, !scoped && complimentaryAware,
       );
       if (!cartItems.length) throw new Error("custom_order_items_required");
       const catalog=await loadProductCatalog();
       const lineItems=scoped ? resolveCheckoutLineItems(cartItems,catalog)
         : resolveEditableCheckoutLineItems(cartItems,catalog,existing.lineItems,String(existing.currency || "usd"));
+      const billable = billableCustomOrderLines(lineItems);
       const currencies = new Set(lineItems.map((item) => item.currency));
       if (currencies.size !== 1) throw new Error("custom_order_currency_mismatch");
       const currency = lineItems[0].currency;
@@ -3369,7 +3422,13 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
         cartItems:body.cartItems,stripeMode,expectedAmountTotal:body.expectedAmountTotal,
       },lineItems,amountShipping,stripeMode);
 
+      const previousLines: CheckoutLineItem[] = Array.isArray(existing.lineItems) ? existing.lineItems : [];
+      const previousComps = previousLines.filter(isComplimentaryLine);
+      const nextComps = lineItems.filter(isComplimentaryLine);
+      const compsChanged = JSON.stringify(previousComps) !== JSON.stringify(nextComps);
+
       if (existingStatus === "closed") {
+        if (compsChanged) throw new CheckoutStateError(409, "Complimentary items can only be changed on an unpaid order.");
         const amountSubtotal = lineItems.reduce((total, item) => total + (item.unitAmount * item.quantity), 0);
         const amountTotal = amountSubtotal + amountShipping;
         const updatedAt = nowIso();
@@ -3412,16 +3471,55 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
       const publicOrderUrl = customerEmail ? getPublicOrderUrl(PUBLIC_SITE_ORIGIN, targetOrderId, customerEmail) : "";
       const successUrl = appendUrlParams(getPublicOrderUrl(PUBLIC_SITE_ORIGIN, targetOrderId, customerEmail).replace("/order.html", "/receipt.html"), { session_id: "{CHECKOUT_SESSION_ID}" });
       const stripe = getStripeClientForMode(stripeMode);
+
+      // Order-only edits don't change billable quantities, prices, tax policy,
+      // contact, shipping or payment mode. Preserve the exact link and session.
+      if (!scoped && (previousComps.length || nextComps.length) && !modeChanged
+        && currency === existing.currency && amountShipping === Number(existing.amountShipping || 0)
+        && customerName === String(existing.customerName || "") && customerEmail === String(existing.customerEmail || "")
+        && JSON.stringify(previousLines.filter(x => !isComplimentaryLine(x))) === JSON.stringify(billable)) {
+        if (!existing.checkoutSessionId || existing.paidAt || existing.checkoutTransition)
+          throw new CheckoutStateError(409, "checkout_changed");
+        const session = await stripe.checkout.sessions.retrieve(existing.checkoutSessionId, {expand:["payment_intent"]});
+        assertOrderSession(orderId, existing, session);
+        const intent = typeof session.payment_intent === "string"
+          ? await stripe.paymentIntents.retrieve(session.payment_intent) : session.payment_intent;
+        if (session.payment_status !== "unpaid" || !["open","expired"].includes(session.status || "")
+          || (intent && !["requires_payment_method","requires_confirmation",...(session.status === "expired" ? ["canceled"] : [])].includes(intent.status)))
+          throw new CheckoutStateError(409, "checkout_payment_in_progress_or_paid");
+        if (session.amount_total !== existing.amountTotal || session.currency !== existing.currency)
+          throw new CheckoutStateError(409, "checkout_session_mismatch");
+        await getAdminDb().runTransaction(async (tx:any) => {
+          const current = (await tx.get(orderRef)).data();
+          if (current?.lastCheckoutEditRequest === updateRequestId) {
+            if (current.lastCheckoutEditDigest !== editDigest) throw new CheckoutStateError(409, "order_request_conflict");
+            return;
+          }
+          if (!current || current.status !== "checkout_created" || current.paidAt || current.checkoutTransition
+            || current.checkoutSessionId !== existing.checkoutSessionId || current.updatedAt !== existing.updatedAt
+            || checkoutFingerprint(current) !== checkoutFingerprint(existing))
+            throw new CheckoutStateError(409, "checkout_changed");
+          tx.set(orderRef, {lineItems, updatedAt:nowIso(), updatedByAdminEmail:requestedByAdminEmail,
+            lastCheckoutEditRequest:updateRequestId, lastCheckoutEditDigest:editDigest,
+            lastCheckoutEditPreservedSession:true}, {merge:true});
+        });
+        return {ok:true,orderId,checkoutSessionId:existing.checkoutSessionId,
+          checkoutLinkSessionId:existing.checkoutLinkSessionId || existing.checkoutSessionId,
+          checkoutUrl:existing.checkoutUrl || "",stripeMode,checkoutSessionPreserved:true,
+          checkoutExpired:session.status === "expired"};
+      }
       if(existing.checkoutChannel==="embedded")existingOrderCheckoutDependencies().parameters(targetOrderId,{...existing,lineItems,currency,amountSubtotal,amountShipping,amountTotal,customerEmail});
       editLock=await beginCheckoutTransition(getAdminDb(),orderId,"edit",updateRequestId+":"+editDigest,existing.checkoutSessionId,
-        ["checkout_created"],scoped ? async(tx,current)=>{
+        ["checkout_created"],async(tx,current)=>{
+          if (checkoutFingerprint(current)!==checkoutFingerprint(existing)) throw new CheckoutStateError(409,"checkout_changed");
+          if (!scoped) return;
           const currentGrant=(await tx.get(scoped.ref)).data();
           verifyIntegrationGrant(currentGrant,scoped.tokenHash,"orders:edit");
           assertEditTarget(currentGrant,orderId,current);
           if(currentGrant.orderCount!==0 || currentGrant.editOrderVersion!==scopedEditVersion(current)
             || currentGrant.editOrderVersion!==scoped.editOrderVersion) throw new IntegrationError(409,"integration_edit_order_changed");
           reserveIntegrationOrder(currentGrant,amountTotal);
-        } : undefined);
+        });
       await expireUnpaidCheckout(getStripeClientForMode(existingStripeMode),orderId,editLock.order,editLock.lease.id);
       replacementStarted=true;
       const session = await stripe.checkout.sessions.create(existing.checkoutChannel==="embedded" ? existingOrderCheckoutDependencies().parameters(targetOrderId,{...existing,lineItems,currency,amountSubtotal,amountShipping,amountTotal,customerEmail}) : {
@@ -3430,7 +3528,7 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
         cancel_url: `${PUBLIC_SITE_ORIGIN}/products.html`,
         client_reference_id: targetOrderId,
         ...customerCollection(customerEmail),
-        line_items: lineItems.map((item) => ({
+        line_items: billable.map((item) => ({
           price_data: {
             currency,
             unit_amount: item.unitAmount,
@@ -3476,7 +3574,7 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
         stripeMode,
         checkoutSessionId: session.id,
         checkoutLinkSessionId: modeChanged?session.id:(existing.checkoutLinkSessionId||existing.checkoutSessionId),
-        checkoutChannel:existing.checkoutChannel||"hosted",checkoutTransition:null,lastCheckoutEditRequest:updateRequestId,lastCheckoutEditDigest:editDigest,
+        checkoutChannel:existing.checkoutChannel||"hosted",checkoutTransition:null,lastCheckoutEditRequest:updateRequestId,lastCheckoutEditDigest:editDigest,lastCheckoutEditPreservedSession:false,
         checkoutUrl: session.url || "",
         paymentIntentId: "",
         latestStripeEventId: "",
@@ -3527,7 +3625,8 @@ export const updateCustomOrder = onRequest(
         const action=request.body.action==="get_checkout_link"?"get":request.body.action==="issue_checkout_link"?"issue":"revoke";
         response.json(await manageCheckoutLink(getAdminDb(),String(request.body.orderId||""),action,requestedByAdminEmail));return;
       }
-      response.status(200).json(await applyCustomOrderEdit(request.body,request.header("x-idempotency-key"),requestedByAdminEmail));
+      const {draft, complimentaryAware} = unpackAdminOrderDraft(request.body);
+      response.status(200).json(await applyCustomOrderEdit(draft,request.header("x-idempotency-key"),requestedByAdminEmail,undefined,complimentaryAware));
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       logger.error("updateCustomOrder failed", error);
@@ -3745,15 +3844,14 @@ export const getPublicOrderReceiptLink = onRequest(
         const stripeDashboardUrl = paymentIntentId
           ? getStripePaymentIntentUrl(paymentIntentId, stripeMode)
           : getStripePaymentSearchUrl(session.id, stripeMode);
-        receiptOrderData = {
-          ...data,
+        const receiptBackfill = {
           paymentNotificationCoordination: data.paymentNotificationCoordination || (data.paidAt || data.status === "paid" ? "legacy" : "v1"),
           id: orderId,
           agreementId: String(data.agreementId || session.metadata?.agreementId || "").trim(),
           orderType: String(data.orderType || session.metadata?.orderType || "").trim(),
           status: isPaid ? "paid" : String(data.status || "checkout_created"),
           taxBehavior: stripeTaxBehavior(session.line_items?.data || []),
-          lineItems,
+          lineItems: data.orderType === CUSTOM_ORDER_TYPE && Array.isArray(data.lineItems) ? data.lineItems : lineItems,
           currency: String(session.currency || data.currency || "").toLowerCase(),
           amountSubtotal: Number(session.amount_subtotal) || Number(data.amountSubtotal) || 0,
           amountTax: Number(totalDetails?.amount_tax) || Number(data.amountTax) || 0,
@@ -3773,7 +3871,22 @@ export const getPublicOrderReceiptLink = onRequest(
           adminOrderUrl: String(data.adminOrderUrl || getAdminOrderUrl(String(session.success_url || ""), orderId)),
         };
 
-        await orderSnapshot.ref.set(receiptOrderData, { merge: true });
+        receiptOrderData = {...data, ...receiptBackfill};
+        if (data.orderType === CUSTOM_ORDER_TYPE) {
+          // Only backfill payment fields. Preserve a comp edit that committed
+          // between the original receipt read and the paid Stripe response.
+          await getAdminDb().runTransaction(async (tx:any) => {
+            const current = (await tx.get(orderSnapshot.ref)).data();
+            if (!current || current.checkoutSessionId !== session.id) throw new Error("order_session_mismatch");
+            const {lineItems: _agreedLines, ...paymentDetails} = receiptBackfill;
+            const patch = {...paymentDetails,
+              ...(Array.isArray(current.lineItems) ? {} : {lineItems}),
+              ...(current.status === "closed" ? {status:"closed"} : {}),
+              paymentNotificationCoordination:current.paymentNotificationCoordination || paymentDetails.paymentNotificationCoordination};
+            receiptOrderData = {...current, ...patch};
+            tx.set(orderSnapshot.ref, patch, {merge:true});
+          });
+        } else await orderSnapshot.ref.set(receiptOrderData, { merge: true });
         if (isPaid) {
           await markLinkedAgreementPaid(
             orderId,
@@ -4412,7 +4525,9 @@ export const markOrderPaidByCash = onRequest(
 );
 
 export const linkOrderLedgerPayment = onRequest(
-  { region: "us-central1" },
+  // The public invoker lets browser preflight reach this handler; the POST
+  // still requires Firebase sign-in and the application admin allowlist.
+  { region: "us-central1", invoker: "public", secrets: [STRIPE_SECRET_KEY] },
   async (request, response) => {
     setCorsHeaders(response, request.header("origin") || "");
     if (request.method === "OPTIONS") {
@@ -4427,10 +4542,49 @@ export const linkOrderLedgerPayment = onRequest(
       const requestedByAdminEmail = await requireAdmin(request);
       const orderId = normalizeString(request.body?.orderId, 200);
       const ledgerEntryId = normalizeString(request.body?.ledgerEntryId, 200);
-      if (!orderId || !ledgerEntryId) throw new Error("link_ids_required");
+      if (!orderId || !ledgerEntryId || orderId.includes("/") || ledgerEntryId.includes("/"))
+        throw new Error("link_ids_required");
+      const stripePayoutId = request.body?.stripePayoutId ?? "";
+      if (typeof stripePayoutId !== "string" || (stripePayoutId && !/^po_[A-Za-z0-9]{8,100}$/.test(stripePayoutId)))
+        throw new Error("payout_id_invalid");
       const db = getAdminDb();
       const orderRef = db.collection("orders").doc(orderId);
       const ledgerRef = db.collection("ledger").doc("entries");
+      // All Stripe operations here are read-only and outside the Firestore transaction.
+      let verified: { paymentIntentId: string; amountTotal: number; amount: number; arrivalDate: string } | null = null;
+      const eligibleStripeOrder = (order: any) => order.stripeMode === "live" && order.currency === "usd"
+        && ["paid", "closed"].includes(order.status) && Boolean(order.paidAt)
+        && /^pi_[A-Za-z0-9]+$/.test(String(order.paymentIntentId || ""));
+      if (stripePayoutId) {
+        const snapshot = await orderRef.get();
+        if (!snapshot.exists) throw new Error("order_not_found");
+        const order = snapshot.data() || {};
+        if (!eligibleStripeOrder(order)) throw new Error("payout_order_not_paid");
+        const stripe = getStripeClientForMode("live");
+        try {
+          const payout = await stripe.payouts.retrieve(stripePayoutId);
+          if (!payout.livemode || !payout.automatic || payout.status !== "paid" || payout.type !== "bank_account"
+            || payout.reconciliation_status !== "completed" || payout.currency !== "usd"
+            || !Number.isSafeInteger(payout.amount) || payout.amount <= 0 || !Number.isSafeInteger(payout.arrival_date))
+            throw new Error("payout_not_ready");
+          const intent = await stripe.paymentIntents.retrieve(order.paymentIntentId, { expand: ["latest_charge"] });
+          const charge = intent.latest_charge;
+          if (!intent.livemode || intent.status !== "succeeded" || intent.currency !== "usd"
+            || intent.amount_received !== order.amountTotal || !charge || typeof charge === "string"
+            || !charge.paid || charge.amount_refunded !== 0 || charge.disputed)
+            throw new Error("payout_charge_not_found");
+          const balanceId = typeof charge.balance_transaction === "string" ? charge.balance_transaction : charge.balance_transaction?.id;
+          if (!balanceId) throw new Error("payout_charge_not_found");
+          const transactions = await stripe.balanceTransactions.list({ payout: stripePayoutId, limit: 100 }).autoPagingToArray({ limit: 1000 });
+          if (!transactions.some(tx => tx.id === balanceId && tx.amount === order.amountTotal && tx.currency === "usd"))
+            throw new Error("payout_charge_not_found");
+          verified = {paymentIntentId: order.paymentIntentId, amountTotal: order.amountTotal,
+            amount: payout.amount, arrivalDate: new Date(payout.arrival_date * 1000).toISOString().slice(0, 10)};
+        } catch (error) {
+          if (error instanceof Error && ["payout_not_ready", "payout_charge_not_found"].includes(error.message)) throw error;
+          throw new Error("payout_verification_unavailable");
+        }
+      }
       await db.runTransaction(async (transaction) => {
         const [orderSnapshot, ledgerSnapshot] = await Promise.all([
           transaction.get(orderRef),
@@ -4440,18 +4594,48 @@ export const linkOrderLedgerPayment = onRequest(
         const order = orderSnapshot.data() || {};
         if (String(order.status || "") === "canceled") throw new Error("order_not_linkable");
         const currentLedgerEntryId = String(order.ledgerEntryId || order.cashLedgerEntryId || "").trim();
-        if (currentLedgerEntryId && currentLedgerEntryId !== ledgerEntryId) throw new Error("order_already_linked");
+        if (!verified && currentLedgerEntryId && currentLedgerEntryId !== ledgerEntryId) throw new Error("order_already_linked");
         const entries = Array.isArray(ledgerSnapshot.data()?.items) ? [...ledgerSnapshot.data()!.items] : [];
         const entryIndex = entries.findIndex((item: Record<string, unknown>) => String(item?.id || "") === ledgerEntryId);
         if (entryIndex < 0) throw new Error("ledger_entry_not_found");
         const entry = { ...(entries[entryIndex] as Record<string, unknown>) };
-        const linkedOrderId = String(entry.orderId || "").trim();
-        if (linkedOrderId && linkedOrderId !== orderId) throw new Error("ledger_entry_already_linked");
-        const amount = Number(entry.amount) || 0;
-        const orderAmount = (Math.max(0, Math.round(Number(order.amountTotal) || 0))) / 100;
-        if (amount <= 0 || Math.abs(amount - orderAmount) >= 0.005) throw new Error("payment_amount_mismatch");
+        const linkedOrderIds = new Set([
+          entry.orderId, ...(Array.isArray(entry.orderIds) ? entry.orderIds : []),
+        ].map(value => String(value || "").trim()).filter(Boolean));
+        const payoutBindings: Record<string, string> = ledgerSnapshot.data()?.stripePayoutLinks || {};
+        if (!verified && /^stripe\b/i.test(String(entry.title || "").trim()) && currentLedgerEntryId !== ledgerEntryId)
+          throw new Error("payment_amount_mismatch");
+        if (verified) {
+          if (!eligibleStripeOrder(order) || order.paymentIntentId !== verified.paymentIntentId || order.amountTotal !== verified.amountTotal)
+            throw new Error("payout_order_not_paid");
+          const existingPayoutEntry = String(order.stripePayoutLedgerEntryId || "");
+          if (existingPayoutEntry && existingPayoutEntry !== ledgerEntryId) throw new Error("payout_already_linked");
+          if (currentLedgerEntryId === ledgerEntryId
+            || (payoutBindings[stripePayoutId] && payoutBindings[stripePayoutId] !== ledgerEntryId)
+            || Object.entries(payoutBindings).some(([payout, id]) => payout !== stripePayoutId && id === ledgerEntryId)
+            || (!payoutBindings[stripePayoutId] && linkedOrderIds.size))
+            throw new Error("payout_already_linked");
+          const cents = Math.round(Number(entry.amount) * 100);
+          if (!["posted", "reconciled"].includes(String(entry.status)) || !/^stripe\b/i.test(String(entry.title || "").trim())
+            || cents !== verified.amount || entry.applicableDate !== verified.arrivalDate)
+            throw new Error("payout_bank_mismatch");
+          if (existingPayoutEntry === ledgerEntryId && payoutBindings[stripePayoutId] === ledgerEntryId && linkedOrderIds.has(orderId)) return;
+          linkedOrderIds.add(orderId);
+          entries[entryIndex] = { ...entry, orderIds: [...linkedOrderIds], updatedAt: Date.now() };
+          transaction.set(ledgerRef, { items: entries, stripePayoutLinks: {...payoutBindings, [stripePayoutId]: ledgerEntryId}, updatedAt: new Date() }, { merge: true });
+          transaction.set(orderRef, { stripePayoutLedgerEntryId: ledgerEntryId, stripePayoutLinkedByAdminEmail: requestedByAdminEmail,
+            updatedAt: nowIso() }, { merge: true });
+          return;
+        }
+        if (Object.values(payoutBindings).includes(ledgerEntryId) || [...linkedOrderIds].some(id => id !== orderId)) throw new Error("ledger_entry_already_linked");
+        const amount = Number(entry.amount);
+        const orderAmount = Number(order.amountTotal);
+        if (!Number.isSafeInteger(orderAmount) || orderAmount <= 0 || !Number.isFinite(amount)
+          || amount <= 0 || Math.abs(amount - orderAmount / 100) >= 0.005) throw new Error("payment_amount_mismatch");
+        if (currentLedgerEntryId === ledgerEntryId && linkedOrderIds.has(orderId)) return;
         const now = nowIso();
         entry.orderId = orderId;
+        entry.orderIds = [orderId];
         entry.updatedAt = Date.now();
         entries[entryIndex] = entry;
         const paidAt = String(order.paidAt || (entry.applicableDate ? `${entry.applicableDate}T12:00:00.000Z` : now));
@@ -4465,7 +4649,7 @@ export const linkOrderLedgerPayment = onRequest(
           paymentLinkedByAdminEmail: requestedByAdminEmail,
         }, { merge: true });
       });
-      response.status(200).json({ ok: true, orderId, ledgerEntryId });
+      response.status(200).json({ ok: true, orderId, ledgerEntryId, ...(stripePayoutId ? {stripePayoutId} : {}) });
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       const errors: Record<string, [number, string]> = {
@@ -4477,7 +4661,14 @@ export const linkOrderLedgerPayment = onRequest(
         order_not_linkable: [409, "Canceled orders cannot be linked to payments."],
         order_already_linked: [409, "This order is already linked to another ledger payment."],
         ledger_entry_already_linked: [409, "This ledger payment is already linked to another order."],
-        payment_amount_mismatch: [409, "The ledger payment must be a positive credit matching the order total."],
+        payout_id_invalid: [400, "Enter the Stripe payout ID (po_…)."],
+        payout_order_not_paid: [409, "Only an already-paid live USD Stripe order can be reconciled to a payout."],
+        payout_not_ready: [409, "Stripe has not reconciled this automatic bank payout, or it is not a paid live USD payout."],
+        payout_charge_not_found: [409, "Stripe did not verify this order’s charge in that payout."],
+        payout_already_linked: [409, "This payout or ledger entry already has a different link."],
+        payout_bank_mismatch: [409, "Select the posted Stripe bank credit with the same payout amount and arrival date."],
+        payout_verification_unavailable: [503, "Couldn’t verify this payout with Stripe. No link was made."],
+        payment_amount_mismatch: [409, "The credit must match the gross order total. Reconcile a net or combined Stripe payout separately."],
       };
       const [status, errorMessage] = errors[message] || [500, "Failed to link order and ledger payment."];
       response.status(status).json({ error: errorMessage });
