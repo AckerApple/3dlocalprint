@@ -648,6 +648,7 @@ const normalizeOrderRecord = (id: string, data: Record<string, unknown>): OrderR
     checkoutLinkSessionId: String(data.checkoutLinkSessionId || "").trim(),
     checkoutChannel: String(data.checkoutChannel || "").trim(),
     deliveryAddress: safeDeliveryAddress(data.deliveryAddress),
+    ...(typeof data.deliveryCustomerId === "string" && /^[\w-]{1,160}$/.test(data.deliveryCustomerId) ? { deliveryCustomerId: data.deliveryCustomerId } : {}),
     ...(data.taxPricing === "inclusive" || data.taxPricing === "exclusive" ? {taxPricing:data.taxPricing} : {}),
     paymentIntentId,
     stripeCustomerId: String(data.stripeCustomerId || "").trim(),

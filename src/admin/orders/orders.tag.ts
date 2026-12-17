@@ -1098,7 +1098,7 @@ const findCustomerByEmail = (email = "") => {
 
 const deliveryQuotes = new Map<string,{approval:string;amountTotal:number;amountTaxIncluded:number;amountTaxAdded:number;amountBeforeTax:number;exclusive:boolean}>();
 let deliveryBusyOrder = "";
-const requestDeliveryAction = async (order: OrderRecord, customer: CustomerRecord, action: "attach_delivery_address"|"preview_inclusive_tax"|"prepare_inclusive_checkout"|"preview_exclusive_tax"|"prepare_exclusive_checkout") => {
+const requestDeliveryAction = async (order: OrderRecord, customerId: string, action: "attach_delivery_address"|"preview_inclusive_tax"|"prepare_inclusive_checkout"|"preview_exclusive_tax"|"prepare_exclusive_checkout") => {
   if (deliveryBusyOrder) return;
   const quote = deliveryQuotes.get(order.id);
   const exclusive = action === "preview_exclusive_tax" || action === "prepare_exclusive_checkout";
@@ -1115,7 +1115,7 @@ const requestDeliveryAction = async (order: OrderRecord, customer: CustomerRecor
     if (!token) throw Error("Sign in again.");
     const response = await fetch(getUpdateOrderUrl(),{method:"POST",
       headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
-      body:JSON.stringify({action,orderId:order.id,customerId:customer.id,...(preparing?{approval}:{})}),
+      body:JSON.stringify({action,orderId:order.id,customerId,...(preparing?{approval}:{})}),
     });
     const data = await response.json();
     if (!response.ok || !data.ok) throw Error(data.error || "Could not update delivery and tax.");
@@ -1138,6 +1138,12 @@ const DeliverySection = (order: OrderRecord) => {
   const matches = customers$.value.filter(c=>email && c.emailNormalized === email);
   const customer = matches.length === 1 ? matches[0] : null;
   const address = customer?.deliveryAddress;
+  // The order already holds a server-verified customer binding and address. A
+  // delayed or failed list read must not hide checkout controls for that order.
+  // The server still loads the customer and revalidates the email and address.
+  const boundCustomerId = email && order.deliveryAddress && order.deliveryCustomerId && matches.length === 0
+    ? order.deliveryCustomerId : "";
+  const previewCustomerId = customer && address ? customer.id : boundCustomerId;
   const quote = deliveryQuotes.get(order.id);
   const browardDate = new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"})
     .formatToParts(new Date());
@@ -1145,29 +1151,29 @@ const DeliverySection = (order: OrderRecord) => {
   const localDate = `${part("year")}-${part("month")}-${part("day")}`;
   const broward = order.currency === "usd" && Number.isSafeInteger(order.amountTotal) && order.amountTotal > 0
     && order.amountTotal <= 100_000_000 && localDate >= "2026-12-01" ? browardInclusiveEstimate(order.amountTotal,localDate) : null;
-  const editable = Boolean(customer && address);
+  const editable = Boolean(previewCustomerId);
   return div.class`orders-detail-section orders-detail-section-wide`(
     h2.class`orders-detail-section-title`("Delivery & sales tax"),
     order.deliveryAddress ? p.class`orders-meta`(`Address saved on order: ${order.deliveryAddress.line1}, ${order.deliveryAddress.city}, ${order.deliveryAddress.state} ${order.deliveryAddress.postal_code}`) : null,
     order.taxPricing === "inclusive" ? p.class`orders-meta`("The current checkout includes applicable tax in the order total.") : order.taxPricing === "exclusive" ? p.class`orders-meta`("The current checkout adds applicable tax to the subtotal.") : null,
     broward && !quote && order.taxPricing !== "exclusive" ? p.class`orders-meta`(`Broward estimate (${(broward.rateBasisPoints / 100).toFixed(2)}%): ${formatMoney(broward.amountTaxIncluded,order.currency)} included in ${formatMoney(broward.amountTotal,order.currency)} if fully taxable. This estimate does not change the live checkout.`) : null,
     address ? p.class`orders-meta`(`Customer’s saved address: ${address.line1}, ${address.city}, ${address.state} ${address.postal_code}`)
-      : p.class`orders-meta`(matches.length > 1 ? "More than one customer matches this email. Resolve the duplicate before attaching an address." : "Save a delivery address on the customer whose email matches the order first."),
+      : boundCustomerId ? null : p.class`orders-meta`(matches.length > 1 ? "More than one customer matches this email. Resolve the duplicate before attaching an address." : "Save a delivery address on the customer whose email matches the order first."),
     customer && !address ? a.class`ghost-button`.href(getCustomerAdminHref(customer))("Open customer to add address") : null,
-    editable && customer ? div.class`orders-detail-actions`(
+    editable ? div.class`orders-detail-actions`(
+      customer && address ? button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
+        .onClick(()=>requestDeliveryAction(order,customer.id,"attach_delivery_address"))("Attach address only") : null,
       button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
-        .onClick(()=>requestDeliveryAction(order,customer,"attach_delivery_address"))("Attach address only"),
+        .onClick(()=>requestDeliveryAction(order,previewCustomerId,"preview_exclusive_tax"))("Preview tax added on top"),
       button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
-        .onClick(()=>requestDeliveryAction(order,customer,"preview_exclusive_tax"))("Preview tax added on top"),
-      button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
-        .onClick(()=>requestDeliveryAction(order,customer,"preview_inclusive_tax"))("Preview included tax")
+        .onClick(()=>requestDeliveryAction(order,previewCustomerId,"preview_inclusive_tax"))("Preview included tax")
     ) : null,
-    quote && editable && customer ? div.class`orders-detail-lines`(
+    quote && editable ? div.class`orders-detail-lines`(
       DetailMoney("Before tax",quote.amountBeforeTax,order.currency), DetailMoney(quote.exclusive ? "Estimated tax added" : "Estimated included tax",quote.exclusive ? quote.amountTaxAdded : quote.amountTaxIncluded,order.currency),
       DetailMoney(quote.exclusive ? "Estimated total" : "Total stays",quote.amountTotal,order.currency),
       p.class`orders-meta`(quote.exclusive ? "Stripe confirms any added tax using the delivery address entered at checkout." : "Stripe confirms the final tax using the delivery address entered at checkout. No tax will be added on top."),
       button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
-        .onClick(()=>requestDeliveryAction(order,customer,quote.exclusive ? "prepare_exclusive_checkout" : "prepare_inclusive_checkout"))(quote.exclusive ? "Replace Stripe checkout with tax added on top" : "Replace Stripe checkout with tax included")
+        .onClick(()=>requestDeliveryAction(order,previewCustomerId,quote.exclusive ? "prepare_exclusive_checkout" : "prepare_inclusive_checkout"))(quote.exclusive ? "Replace Stripe checkout with tax added on top" : "Replace Stripe checkout with tax included")
     ) : null
   );
 };
