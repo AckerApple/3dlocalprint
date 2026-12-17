@@ -35,7 +35,8 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
     const subtotal = lines.reduce((sum: number, x: any) => sum + x.quantity * x.unitAmount, 0);
     const total = Number(order.amountTotal);
     const storedTax = Number(order.amountTax || 0);
-    const fixedTotal = billable.every(fixedCheckoutLine);
+    const fixedPaymentFlow = billable.every(fixedCheckoutLine);
+    const fixedTotal = fixedPaymentFlow || order.taxPricing === "inclusive";
     const storedAddedTax = total - subtotal - shipping;
     if (!Number.isSafeInteger(subtotal + shipping) || !Number.isSafeInteger(total) || !Number.isSafeInteger(storedTax)
         || storedTax < 0 || storedAddedTax < 0 || storedAddedTax > storedTax || (fixedTotal && storedAddedTax !== 0))
@@ -59,10 +60,16 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
         || (paymentStatus === "paid" && (calculated.amountTotal === total
             || (storedStatus === "checkout_created" && !order.paidAt && session.payment_status === "paid")))));
     const recorded = paymentStatus === "paid" && storedTax > 0;
+    // Only a server-verified, product/destination-specific preview can add this line.
+    // Never use a display estimate to change payable amounts or validate Stripe.
+    const savedEstimate = order.checkoutTaxEstimate;
+    const canShowEstimate = order.taxPricing === "inclusive" && canPay && !order.checkoutTransition
+        && Number.isSafeInteger(savedEstimate) && savedEstimate >= 0 && savedEstimate < total
+        && session.automatic_tax?.status === "requires_location_inputs";
     const checkoutTax: CheckoutTaxBreakdown = useQuote && calculated ? calculated : {
-        status: recorded ? "recorded" : session.automatic_tax?.status === "failed" || paymentStatus === "paid" ? "unavailable" : "pending",
+        status: recorded ? "recorded" : canShowEstimate ? "estimated" : session.automatic_tax?.status === "failed" || paymentStatus === "paid" ? "unavailable" : "pending",
         amountItems: subtotal, amountShipping: shipping, amountTotal: total,
-        amountTaxAdded: recorded ? storedAddedTax : 0, amountTaxIncluded: recorded ? storedTax - storedAddedTax : 0,
+        amountTaxAdded: recorded ? storedAddedTax : 0, amountTaxIncluded: recorded ? storedTax - storedAddedTax : canShowEstimate ? savedEstimate : 0,
         fixedTotal, exempt: false,
     };
     const canContinueHosted = canPay && !order.checkoutTransition && (session.ui_mode == null || session.ui_mode === "hosted")
@@ -76,7 +83,7 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
     }
     // Non-fixed items keep their existing Stripe-hosted tax/pricing policy. Only
     // fixed orders may migrate to the embedded, tax-inclusive session.
-    const canStartCheckout = fixedTotal
+    const canStartCheckout = fixedPaymentFlow
         ? storedStatus === "checkout_created" && !order.checkoutTransition && ["unpaid", "expired"].includes(paymentStatus)
         : Boolean(checkoutUrl);
     return { id: orderId, customerReference: String(order.customerReference || ""), status: storedStatus, paymentStatus, canPay, canStartCheckout, checkoutUrl, stripeMode: mode, livemode: mode === "live", currency, amountSubtotal: subtotal, amountShipping: shipping, amountTax: storedTax, amountTotal: total, checkoutTax,

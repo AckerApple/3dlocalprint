@@ -37,8 +37,12 @@ import type { ManufacturerItem } from "../../types/filament.js";
 import type { AgreementRecord, AgreementServiceItem, AgreementStatus } from "../../types/agreement.js";
 import type { ModelLinkQuoteRequestRecord } from "../../types/model-link-quote-request.js";
 import type { CustomerRecord } from "../../types/customer.js";
+import { normalizeDeliveryAddress, safeDeliveryAddress } from "../../../firebase-hosting/functions/src/orderDelivery.js";
 import type { OrderLineItem, OrderRecord, OrderStatus } from "../../types/order.js";
 import type { ProductImage, ProductItem } from "../../types/product.js";
+import type { LedgerEntry, MoneyAccount } from "../../types/ledger.js";
+import { planWeeklyCheckpoint, type LedgerCheckpoint } from "../accounting/ledger/reconciliation.js";
+import { saveSelectedTruistRows, saveSelectedStatementRows } from "../accounting/ledger/truist-write.js";
 import { normalizeProductCategories } from "../../product-categories.js";
 
 const REQUIRED_FIREBASE_ENV_KEYS = [
@@ -643,6 +647,8 @@ const normalizeOrderRecord = (id: string, data: Record<string, unknown>): OrderR
     checkoutUrl: String(data.checkoutUrl || "").trim(),
     checkoutLinkSessionId: String(data.checkoutLinkSessionId || "").trim(),
     checkoutChannel: String(data.checkoutChannel || "").trim(),
+    deliveryAddress: safeDeliveryAddress(data.deliveryAddress),
+    ...(data.taxPricing === "inclusive" ? {taxPricing:"inclusive" as const} : {}),
     paymentIntentId,
     stripeCustomerId: String(data.stripeCustomerId || "").trim(),
     organizationCheckoutRequestId: String(data.organizationCheckoutRequestId || "").trim(),
@@ -680,6 +686,7 @@ const subscribeOrders = (callback: (items: OrderRecord[]) => void) =>
   );
 
 const normalizeCustomerRecord = (id: string, data: Record<string, unknown>): CustomerRecord => ({
+  deliveryAddress: safeDeliveryAddress(data.deliveryAddress),
   id: String(data.id || id || "").trim(),
   name: String(data.name || "").trim(),
   email: String(data.email || "").trim(),
@@ -713,6 +720,7 @@ const saveCustomer = async (customer: CustomerRecord) => {
     emailNormalized: normalizeEmail(email),
     phone: String(customer?.phone || "").trim(),
     notes: String(customer?.notes || "").trim(),
+    ...(customer.deliveryAddress !== undefined ? {deliveryAddress:normalizeDeliveryAddress(customer.deliveryAddress)} : {}),
     sourceOrderId: String(customer?.sourceOrderId || "").trim(),
     createdAt: String(customer?.createdAt || "").trim() || new Date().toISOString(),
     updatedAt: new Date().toISOString(),

@@ -1,7 +1,7 @@
 import { saveCustomer, subscribeCustomers } from "../shared/firebase.js";
 import {
   tag, tagElement, section, div, table, thead, tbody, tr, th, td,
-  input, textarea, label, button, p, h1, array, subscribe,
+  input, textarea, label, button, p, h1, h2, array, subscribe,
 } from "taggedjs";
 import { AdminNav } from "../shared/AdminNav.tag.js";
 import { Modal } from "../shared/Modal.tag.js";
@@ -9,6 +9,7 @@ import { toast } from "../shared/toast.js";
 import { replaceMountRoot } from "../shared/ssoMount.js";
 import { startAdminAppShell } from "../shared/adminAppShell.js";
 import type { CustomerRecord } from "../../types/customer.js";
+import { deliveryAddressFields, normalizeDeliveryAddress } from "../../../firebase-hosting/functions/src/orderDelivery.js";
 
 let app = document.getElementById("customersApp");
 const appRoot = { current: app };
@@ -39,7 +40,7 @@ const filteredCustomers = () => {
 };
 const refresh = () => customers$.splice(0, customers$.length, ...customers$.value);
 const openCustomer = (customer?: CustomerRecord) => {
-  draft = customer ? { ...customer } : createDraft();
+  draft = customer ? { ...customer, deliveryAddress:customer.deliveryAddress ? {...customer.deliveryAddress} : null } : createDraft();
   modalOpen = true;
   refresh();
 };
@@ -63,10 +64,13 @@ const persistCustomer = async (keepOpen = false) => {
     toast.error(`A customer already uses ${emailNormalized}.`);
     return;
   }
+  let deliveryAddress;
+  try { deliveryAddress = normalizeDeliveryAddress(draft.deliveryAddress); }
+  catch (error) { toast.error(error instanceof Error ? error.message : "Enter a complete US address."); return; }
   isSaving = true;
   refresh();
   try {
-    await saveCustomer({ ...draft, email: draft.email.trim(), emailNormalized });
+    await saveCustomer({ ...draft, email: draft.email.trim(), emailNormalized, deliveryAddress });
     toast.success("Customer saved.");
     if (!keepOpen) closeCustomer();
   } catch (error) {
@@ -98,6 +102,16 @@ const CustomerModal = () => subscribe(customers$, () => Modal({
       label("Phone", input.class`manufacturer-input`.type`tel`.value(() => draft?.phone || "")
         .onInput((event) => { if (draft) draft.phone = String(event.target.value || ""); })())
     ),
+    h2("Delivery address"),
+    p.class`orders-meta`("Optional US address. Saving it here does not change any order or checkout."),
+    div.class`agreement-create-grid`(...deliveryAddressFields.map(([key,title,hint]) =>
+      label(title, input.class`manufacturer-input`.type`text`.attr("autocomplete",hint)
+        .value(() => draft?.deliveryAddress?.[key] || "")
+        .onInput((event) => {
+          if (!draft) return;
+          const old = draft.deliveryAddress || {line1:"",line2:"",city:"",state:"",postal_code:"",country:"US" as const};
+          draft.deliveryAddress = {...old,[key]:String(event.target.value || "")};
+        })()).key(key))),
     label("Notes", textarea.class`manufacturer-input`.rows`5`.value(() => draft?.notes || "")
       .onInput((event) => { if (draft) draft.notes = String(event.target.value || ""); })()),
     draft.sourceOrderId ? p.class`orders-meta`(`Originally imported from order ${draft.sourceOrderId}.`) : null,
@@ -105,7 +119,7 @@ const CustomerModal = () => subscribe(customers$, () => Modal({
       button.type`button`.class`ghost-button`.disabled(() => isSaving).onClick(closeCustomer)("Cancel"),
       button.type`button`.class`add-button`.attr("data-pin-save", "true")
         .attr("title", "Hold Shift while clicking to save and keep this modal open")
-        .disabled(() => isSaving).onClick((event) => persistCustomer(Boolean(event.shiftKey)))(
+        .disabled(() => isSaving).onClick((event) => persistCustomer(Boolean(event?.shiftKey)))(
         () => isSaving ? "Saving..." : "Save customer"
       )
     )

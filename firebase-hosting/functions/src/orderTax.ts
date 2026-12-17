@@ -17,7 +17,7 @@ export function stripeTaxBehavior(lines: any[]): "inclusive" | "exclusive" | "un
 }
 
 export type CheckoutTaxBreakdown = {
-  status: "calculated" | "recorded" | "pending" | "unavailable";
+  status: "calculated" | "recorded" | "estimated" | "pending" | "unavailable";
   amountItems: number;
   amountShipping: number;
   amountTotal: number;
@@ -26,6 +26,23 @@ export type CheckoutTaxBreakdown = {
   fixedTotal: boolean;
   exempt: boolean;
 };
+
+// Display-only estimate for a fully taxable Broward handoff. Never use
+// this to set a checkout charge, infer a destination, or override Stripe.
+export function browardInclusiveEstimate(total: number, localSaleDate: string) {
+  if (!Number.isSafeInteger(total) || total < 0 || total > 100_000_000) throw new Error("Invalid gross amount.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(localSaleDate) || localSaleDate < "2026-12-01") throw new Error("Rate date not supported.");
+  // Florida DOR TIP 26A01-14, effective 2027-01-01.
+  const rateBasisPoints = localSaleDate >= "2027-01-01" ? 725 : 700;
+  const amountTaxIncluded = Math.round(total * rateBasisPoints / (10_000 + rateBasisPoints));
+  return {rateBasisPoints, amountTaxIncluded, amountBeforeTax:total - amountTaxIncluded, amountTotal:total};
+}
+
+export function effectiveTaxPercent(gross: number, included: number, added: number): string {
+  const taxableBase = gross - included - added;
+  const totalTax = included + added;
+  return taxableBase > 0 && totalTax > 0 ? (100 * totalTax / taxableBase).toFixed(2) + "%" : "";
+}
 
 const cents = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;

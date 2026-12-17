@@ -6,7 +6,7 @@ import { isNameBadgeProduct, validateBadgeName } from "./name-badges.js";
 import { loadProducts } from "./admin/shared/firebase.js";
 import { fetchApiWithFallback } from "./api-url.js";
 import type { ProductItem } from "./types/product.js";
-import type { CheckoutTaxBreakdown } from "../firebase-hosting/functions/src/orderTax.js";
+import { effectiveTaxPercent, type CheckoutTaxBreakdown } from "../firebase-hosting/functions/src/orderTax.js";
 import {
   clearCart,
   loadCart,
@@ -387,21 +387,38 @@ const CartTotals = () => {
       return sum + (variation?.unitAmount ?? product.unitAmount) * item.quantity;
     }, 0);
   };
+  const percentage = (quote: CheckoutTaxBreakdown) => {
+    const pct = effectiveTaxPercent(quote.amountTotal, quote.amountTaxIncluded, quote.amountTaxAdded);
+    return pct ? ` (${pct}${quote.exempt ? "" : " effective"})` : "";
+  };
   return div.class`checkout-totals`(
-    div(_=> `Items subtotal: ${formatPrice(itemsAmount(), currency())}`),
-    _=> tax()?.amountShipping ? div(_=> `Shipping: ${formatPrice(tax()?.amountShipping, currency())}`) : null,
-    _=> known() && tax()?.amountTaxIncluded
-      ? div(_=> `Sales tax included: ${formatPrice(tax()?.amountTaxIncluded, currency())}`) : null,
-    _=> !known() || tax()?.amountTaxAdded || !tax()?.amountTaxIncluded
+    div(_=> {
+      const quote = tax();
+      const containsIncluded = (known() || quote?.status === "estimated") && quote && quote.amountTaxIncluded > 0;
+      return containsIncluded
+        ? `Subtotal before tax: ${formatPrice(quote.amountTotal - quote.amountTaxIncluded - quote.amountTaxAdded, currency())}`
+        : `Items subtotal: ${formatPrice(itemsAmount(), currency())}`;
+    }),
+    _=> tax()?.amountShipping && !((known() || tax()?.status === "estimated") && tax()?.amountTaxIncluded)
+      ? div(_=> `Shipping: ${formatPrice(tax()?.amountShipping, currency())}`) : null,
+    _=> {
+      const quote = tax();
+      if (quote?.status === "estimated")
+        return div(_=> `Estimated sales tax included${percentage(quote)}: ${formatPrice(quote.amountTaxIncluded, currency())}`);
+      if (known() && quote?.amountTaxIncluded)
+        return div(_=> `Sales tax included${!quote.amountTaxAdded ? percentage(quote) : ""}: ${formatPrice(quote.amountTaxIncluded, currency())}`);
+      return null;
+    },
+    _=> tax()?.status !== "estimated" && (!known() || tax()?.amountTaxAdded || !tax()?.amountTaxIncluded)
       ? div(_=> {
         const quote = tax();
-        if (known() && quote) return `Sales tax added: ${formatPrice(quote.amountTaxAdded, currency())}${quote.exempt ? " (exempt)" : ""}`;
+        if (known() && quote)
+          return `Sales tax added${!quote.amountTaxIncluded ? percentage(quote) : ""}: ${formatPrice(quote.amountTaxAdded, currency())}${quote.exempt ? " (exempt)" : ""}`;
         if (!order() && cartState.organizationCheckout && cartState.verifiedOrganizationName)
-          return "Sales tax: Approved exemption on file. Stripe confirms it at checkout.";
-        if (quote?.fixedTotal) return "Sales tax: Included if applicable.";
-        if (quote?.status === "unavailable") return order()?.paymentStatus === "paid"
-          ? "Sales tax breakdown unavailable." : "Sales tax: Not available yet. Confirm in Stripe checkout.";
-        return "Sales tax: Calculated by Stripe after address entry.";
+          return "Sales tax: Approved exemption on file.";
+        if (quote?.fixedTotal) return "Sales tax included if applicable.";
+        if (order()?.paymentStatus === "paid") return "Sales tax breakdown unavailable.";
+        return "Sales tax not yet included.";
       }) : null,
     strong(_=> {
       const final = known() || tax()?.fixedTotal || order()?.paymentStatus === "paid";

@@ -1,4 +1,5 @@
 import {orderCheckoutLink} from "../../order-checkout-link.js";
+import { browardInclusiveEstimate } from "../../../firebase-hosting/functions/src/orderTax.js";
 import { isNameBadgeProduct, validateBadgeName } from "../../name-badges.js";
 import { auth as firebaseAuth, loadProducts, subscribeCustomers, subscribeLedgerEntries, subscribeOrders } from "../shared/firebase.js";
 import {
@@ -1095,8 +1096,75 @@ const findCustomerByEmail = (email = "") => {
   return customers$.value.find((customer: CustomerRecord) => customer.emailNormalized === normalized) || null;
 };
 
+const deliveryQuotes = new Map<string,{approval:string;amountTotal:number;amountTaxIncluded:number;amountBeforeTax:number}>();
+let deliveryBusyOrder = "";
+const requestDeliveryAction = async (order: OrderRecord, customer: CustomerRecord, action: "attach_delivery_address"|"preview_inclusive_tax"|"prepare_inclusive_checkout") => {
+  if (deliveryBusyOrder) return;
+  const approval = deliveryQuotes.get(order.id)?.approval;
+  if (action === "prepare_inclusive_checkout" && (!approval || !window.confirm(
+    "Replace this Stripe session with a tax-included one? The old Stripe-hosted link will stop working. The store checkout link and total will stay the same."
+  ))) return;
+  deliveryQuotes.delete(order.id);
+  deliveryBusyOrder = order.id; refreshOrderModal();
+  try {
+    const token = await (currentAuthUser || firebaseAuth.currentUser)?.getIdToken?.();
+    if (!token) throw Error("Sign in again.");
+    const response = await fetch(getUpdateOrderUrl(),{method:"POST",
+      headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
+      body:JSON.stringify({action,orderId:order.id,customerId:customer.id,...(action==="prepare_inclusive_checkout"?{approval}:{})}),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw Error(data.error || "Could not update delivery and tax.");
+    if (action === "preview_inclusive_tax") deliveryQuotes.set(order.id,data);
+    else toast.success(action === "attach_delivery_address"
+      ? "Delivery address saved on the order. Checkout was not changed."
+      : "Tax-included checkout created. The store link was kept.");
+  } catch (error) { toast.error(error instanceof Error ? error.message : "Could not update delivery and tax."); }
+  finally {deliveryBusyOrder="";refreshOrderModal();}
+};
+
 const getCustomerAdminHref = (customer: CustomerRecord) =>
   `../customers/index.html?customerId=${encodeURIComponent(customer.id)}`;
+
+const DeliverySection = (order: OrderRecord) => {
+  if (order.orderType !== "custom_order" || order.status !== "checkout_created" || order.paidAt
+    || (order.checkoutChannel && order.checkoutChannel !== "hosted") || order.taxExemptCustomer || order.organizationCheckoutRequestId)
+    return null;
+  const email = String(order.customerEmail || "").trim().toLowerCase();
+  const matches = customers$.value.filter(c=>email && c.emailNormalized === email);
+  const customer = matches.length === 1 ? matches[0] : null;
+  const address = customer?.deliveryAddress;
+  const quote = deliveryQuotes.get(order.id);
+  const browardDate = new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"})
+    .formatToParts(new Date());
+  const part = (key:string) => browardDate.find(x=>x.type===key)?.value || "";
+  const localDate = `${part("year")}-${part("month")}-${part("day")}`;
+  const broward = order.currency === "usd" && Number.isSafeInteger(order.amountTotal) && order.amountTotal > 0
+    && order.amountTotal <= 100_000_000 && localDate >= "2026-12-01" ? browardInclusiveEstimate(order.amountTotal,localDate) : null;
+  const editable = Boolean(customer && address);
+  return div.class`orders-detail-section orders-detail-section-wide`(
+    h2.class`orders-detail-section-title`("Delivery & included sales tax"),
+    order.deliveryAddress ? p.class`orders-meta`(`Address saved on order: ${order.deliveryAddress.line1}, ${order.deliveryAddress.city}, ${order.deliveryAddress.state} ${order.deliveryAddress.postal_code}`) : null,
+    order.taxPricing === "inclusive" ? p.class`orders-meta`("The current checkout includes applicable tax in the order total.") : null,
+    broward && !quote ? p.class`orders-meta`(`Broward estimate (${(broward.rateBasisPoints / 100).toFixed(2)}%): ${formatMoney(broward.amountTaxIncluded,order.currency)} included in ${formatMoney(broward.amountTotal,order.currency)} if fully taxable. This estimate does not change the live checkout.`) : null,
+    address ? p.class`orders-meta`(`Customer’s saved address: ${address.line1}, ${address.city}, ${address.state} ${address.postal_code}`)
+      : p.class`orders-meta`(matches.length > 1 ? "More than one customer matches this email. Resolve the duplicate before attaching an address." : "Save a delivery address on the customer whose email matches the order first."),
+    customer && !address ? a.class`ghost-button`.href(getCustomerAdminHref(customer))("Open customer to add address") : null,
+    editable && customer ? div.class`orders-detail-actions`(
+      button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
+        .onClick(()=>requestDeliveryAction(order,customer,"attach_delivery_address"))("Attach address only"),
+      button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
+        .onClick(()=>requestDeliveryAction(order,customer,"preview_inclusive_tax"))("Preview included tax")
+    ) : null,
+    quote && editable && customer ? div.class`orders-detail-lines`(
+      DetailMoney("Before tax",quote.amountBeforeTax,order.currency), DetailMoney("Estimated included tax",quote.amountTaxIncluded,order.currency),
+      DetailMoney("Total stays",quote.amountTotal,order.currency),
+      p.class`orders-meta`("Stripe confirms the final tax using the delivery address entered at checkout. No tax will be added on top."),
+      button.type`button`.class`ghost-button`.disabled(Boolean(deliveryBusyOrder))
+        .onClick(()=>requestDeliveryAction(order,customer,"prepare_inclusive_checkout"))("Replace Stripe checkout with tax included")
+    ) : null
+  );
+};
 
 const importOrderCustomer = async (order: OrderRecord) => {
   if (!order?.id || importCustomerLoadingOrderId) return;
@@ -1173,7 +1241,9 @@ const OrderDetailModal = () =>
                 h2.class`orders-detail-section-title`("Summary"),
                 DetailItem("Status", order.status.replace(/_/g, " ")),
                 DetailMoney("Subtotal", order.amountSubtotal, order.currency),
-                DetailMoney("Tax", order.amountTax, order.currency),
+                order.taxPricing === "inclusive" && !order.paidAt
+                  ? DetailItem("Sales tax", "Included; final amount confirmed by Stripe")
+                  : DetailMoney("Tax", order.amountTax, order.currency),
                 DetailMoney("Shipping", order.amountShipping, order.currency),
                 DetailMoney("Total", order.amountTotal, order.currency),
                 DetailItem("Payment method", order.paymentMethod || (order.paymentIntentId ? "Stripe" : "—")),
@@ -1199,6 +1269,7 @@ const OrderDetailModal = () =>
                   })()
                 )
               ),
+              DeliverySection(order),
               div.class`orders-detail-section orders-detail-section-wide`(
                 h2.class`orders-detail-section-title`("Items"),
                 order.lineItems.length

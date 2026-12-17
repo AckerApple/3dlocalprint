@@ -1,3 +1,5 @@
+import type { DeliveryAddress } from "../../firebase-hosting/functions/src/orderDelivery.js";
+
 export type OrderStatus =
   | "checkout_created"
   | "paid"
@@ -20,6 +22,8 @@ export type OrderLineItem = {
 };
 
 export type OrderRecord = {
+  deliveryAddress?: DeliveryAddress | null;
+  taxPricing?: "inclusive";
   customerDetailsPending?: boolean;
   orderImage?: {path: string; mime: string; uploadedAt: string};
   id: string;

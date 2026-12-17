@@ -1,3 +1,4 @@
+import { inclusiveDeliveryInput, validateInclusiveSource, inclusiveCalculationParams, readInclusiveCalculation, inclusiveCheckoutFields } from "./inclusiveOrderDelivery";
 import { deliverPaymentNotifications } from "./paymentNotifications";
 import { stripeTaxBehavior, taxPresentation } from "./orderTax";
 import { FIXED_TEST_PRODUCT_ID, fixedCheckoutLine, isComplimentaryLine, hasValidCheckoutUnitAmount } from "./fixedCheckout";
@@ -3359,7 +3360,7 @@ function assertEditTarget(grant: Pick<IntegrationGrant,"editOrderId"|"allowedMod
   if (!validEditOrderId(id) || id !== grant.editOrderId || !order || order.orderType !== CUSTOM_ORDER_TYPE) {
     throw new IntegrationError(404,"integration_order_not_found");
   }
-  if (order.status !== "checkout_created" || order.paidAt || !order.checkoutSessionId || order.lineItems?.some(isComplimentaryLine) ||
+  if (order.status !== "checkout_created" || order.paidAt || !order.checkoutSessionId || order.lineItems?.some(isComplimentaryLine) || order.taxPricing === "inclusive" ||
       !grant.allowedModes.includes(order.stripeMode) || order.currency !== "usd") {
     throw new IntegrationError(409,"integration_order_not_editable");
   }
@@ -3427,6 +3428,8 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
       const nextComps = lineItems.filter(isComplimentaryLine);
       const compsChanged = JSON.stringify(previousComps) !== JSON.stringify(nextComps);
 
+      if (existing.taxPricing === "inclusive" && existingStatus === "closed")
+        throw new CheckoutStateError(409, "Tax-inclusive closed orders cannot be edited here.");
       if (existingStatus === "closed") {
         if (compsChanged) throw new CheckoutStateError(409, "Complimentary items can only be changed on an unpaid order.");
         const amountSubtotal = lineItems.reduce((total, item) => total + (item.unitAmount * item.quantity), 0);
@@ -3508,6 +3511,8 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
           checkoutUrl:existing.checkoutUrl || "",stripeMode,checkoutSessionPreserved:true,
           checkoutExpired:session.status === "expired"};
       }
+      if (existing.taxPricing === "inclusive")
+        throw new CheckoutStateError(409, "Use the delivery and included-tax controls for this order. These changes would replace its inclusive checkout.");
       if(existing.checkoutChannel==="embedded")existingOrderCheckoutDependencies().parameters(targetOrderId,{...existing,lineItems,currency,amountSubtotal,amountShipping,amountTotal,customerEmail});
       editLock=await beginCheckoutTransition(getAdminDb(),orderId,"edit",updateRequestId+":"+editDigest,existing.checkoutSessionId,
         ["checkout_created"],async(tx,current)=>{
@@ -3604,6 +3609,87 @@ async function applyCustomOrderEdit(body: any, key: unknown, requestedByAdminEma
     }
 }
 
+async function manageInclusiveDelivery(action: string, body: any, adminEmail: string) {
+  const orderId = body?.orderId, customerId = body?.customerId;
+  if (!/^custom_[a-f0-9]{32}$/.test(orderId || "") || typeof customerId !== "string"
+    || !/^[\w-]{1,160}$/.test(customerId)
+    || Object.keys(body || {}).some(key => !["action","orderId","customerId","approval"].includes(key)))
+    throw new CheckoutStateError(400, "Select an existing order and matching customer.");
+  const db = getAdminDb(), orderRef = db.collection("orders").doc(orderId);
+  const customerRef = db.collection("customers").doc(customerId);
+  const [orderSnap,customerSnap] = await Promise.all([orderRef.get(),customerRef.get()]);
+  if (!orderSnap.exists || !customerSnap.exists) throw new CheckoutStateError(404, "Order or customer not found.");
+  const order = orderSnap.data()!;
+  const input = inclusiveDeliveryInput(order, customerSnap.data(), customerId);
+  if (action === "attach_delivery_address") {
+    await db.runTransaction(async tx => {
+      const [current,customer] = await Promise.all([tx.get(orderRef),tx.get(customerRef)]);
+      if (inclusiveDeliveryInput(current.data(),customer.data(),customerId).binding !== input.binding)
+        throw new CheckoutStateError(409, "The order or address changed. Reload and try again.");
+      tx.set(orderRef,{deliveryAddress:input.address,deliveryCustomerId:customerId,
+        updatedAt:nowIso(),updatedByAdminEmail:adminEmail},{merge:true});
+    });
+    return {ok:true, checkoutSessionPreserved:true};
+  }
+
+  const stripe = getStripeClientForMode(order.stripeMode);
+  const source = await stripe.checkout.sessions.retrieve(order.checkoutSessionId,{expand:["payment_intent"]});
+  validateInclusiveSource(orderId,order,source);
+  let calculation: Stripe.Tax.Calculation;
+  try { calculation = await stripe.tax.calculations.create(inclusiveCalculationParams(input)); }
+  catch { throw new CheckoutStateError(409, "Stripe could not quote tax for the saved delivery address. No checkout was changed."); }
+  const quote = readInclusiveCalculation(input,calculation);
+  if (action === "preview_inclusive_tax") return {ok:true,...quote};
+  if (body.approval !== quote.approval)
+    throw new CheckoutStateError(409, "The address, order, or quote changed. Preview the tax again before replacing checkout.");
+
+  let lock: Awaited<ReturnType<typeof beginCheckoutTransition>> | undefined;
+  let oldSessionRetired = false;
+  try {
+    lock = await beginCheckoutTransition(db,orderId,"edit",`inclusive:${quote.approval}`,order.checkoutSessionId,
+      ["checkout_created"],async(tx,current)=>{
+        const customer = await tx.get(customerRef);
+        // authorizer runs before the transition marker is written.
+        if (inclusiveDeliveryInput(current,customer.data(),customerId).binding !== input.binding)
+          throw new CheckoutStateError(409, "The order or address changed. Preview the tax again.");
+      });
+    await expireUnpaidCheckout(stripe,orderId,lock.order,lock.lease.id);
+    oldSessionRetired = true;
+    const publicOrderUrl = getPublicOrderUrl(PUBLIC_SITE_ORIGIN,orderId,String(order.customerEmail || ""));
+    const session = await stripe.checkout.sessions.create({
+      mode:"payment", client_reference_id:orderId, ...customerCollection(String(order.customerEmail || "")),
+      success_url:appendUrlParams(publicOrderUrl.replace("/order.html","/receipt.html"),{session_id:"{CHECKOUT_SESSION_ID}"}),
+      cancel_url:`${PUBLIC_SITE_ORIGIN}/products.html`,
+      metadata:{orderId,orderType:CUSTOM_ORDER_TYPE}, payment_intent_data:{metadata:{orderId,orderType:CUSTOM_ORDER_TYPE}},
+      ...inclusiveCheckoutFields(input),
+    },{idempotencyKey:lock.lease.id});
+    assertOrderSession(orderId,{...order,checkoutSessionId:session.id},session);
+    if (session.currency !== "usd" || session.amount_total !== input.amountTotal || !session.url)
+      throw new CheckoutStateError(409, "Stripe did not confirm the original total. The order needs checkout recovery.");
+    const currentLock = lock;
+    await db.runTransaction(async tx => {
+      const current = (await tx.get(orderRef)).data();
+      if (!current || current.checkoutTransition?.id !== currentLock.lease.id || current.status !== "checkout_created"
+        || current.paidAt || current.checkoutSessionId !== order.checkoutSessionId
+        || checkoutFingerprint(current) !== currentLock.lease.fingerprint)
+        throw new CheckoutStateError(409, "The order changed during checkout replacement.");
+      tx.set(orderRef,{deliveryAddress:input.address,deliveryCustomerId:customerId,taxPricing:"inclusive",
+        checkoutSessionId:session.id,checkoutLinkSessionId:order.checkoutLinkSessionId||order.checkoutSessionId,
+        checkoutUrl:session.url,checkoutChannel:"hosted",checkoutTransition:null,checkoutTaxEstimate:quote.amountTaxIncluded,
+        paymentIntentId:"",latestStripeEventId:"",stripeDashboardUrl:getStripePaymentSearchUrl(session.id,order.stripeMode),
+        updatedAt:nowIso(),updatedByAdminEmail:adminEmail},{merge:true});
+    });
+    return {ok:true, amountTotal:quote.amountTotal, amountTaxIncluded:quote.amountTaxIncluded,
+      checkoutSessionReplaced:true, storeCheckoutLinkPreserved:true};
+  } catch (error) {
+    if (lock && !oldSessionRetired) await releaseCheckoutTransition(db,lock.ref,lock.lease);
+    // Leave the transition in place after retirement if the replacement is not confirmed.
+    if (oldSessionRetired && !(error instanceof CheckoutStateError))
+      throw new CheckoutStateError(409, "The old checkout was retired; replacement is unconfirmed. Check the order before retrying.");
+    throw error;
+  }
+}
+
 export const updateCustomOrder = onRequest(
   { region: "us-central1", secrets: [STRIPE_SECRET_KEY, STRIPE_TEST_SECRET_KEY] },
   async (request, response) => {
@@ -3624,6 +3710,11 @@ export const updateCustomOrder = onRequest(
         await checkoutRateLimit(getAdminDb(),requestedByAdminEmail,"admin-links",30);
         const action=request.body.action==="get_checkout_link"?"get":request.body.action==="issue_checkout_link"?"issue":"revoke";
         response.json(await manageCheckoutLink(getAdminDb(),String(request.body.orderId||""),action,requestedByAdminEmail));return;
+      }
+      const deliveryAction = request.body?.action;
+      if (["attach_delivery_address","preview_inclusive_tax","prepare_inclusive_checkout"].includes(deliveryAction)) {
+        response.json(await manageInclusiveDelivery(deliveryAction, request.body, requestedByAdminEmail));
+        return;
       }
       const {draft, complimentaryAware} = unpackAdminOrderDraft(request.body);
       response.status(200).json(await applyCustomOrderEdit(draft,request.header("x-idempotency-key"),requestedByAdminEmail,undefined,complimentaryAware));
