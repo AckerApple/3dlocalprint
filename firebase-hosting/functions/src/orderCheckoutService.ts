@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { ownsCheckout } from "./orderCheckoutSupport";
+import { ownsCheckout, publicOrderCheckout } from "./orderCheckoutSupport";
+import { fixedCheckoutLine } from "./fixedCheckout";
 export class CheckoutStateError extends Error {
     constructor(public status: number, public code: string) { super(code); }
 }
@@ -99,9 +100,20 @@ export async function prepareExistingOrderCheckout(deps: CheckoutDependencies, i
     if (input.termsAccepted !== true)
         throw new CheckoutStateError(400, 'checkout_terms_required');
     assertPayable(first);
-    deps.parameters(id, first);
     const stripe = deps.stripe(mode(first));
-    let session = await stripe.checkout.sessions.retrieve(first.checkoutSessionId, { expand: ['payment_intent'] });
+    if (Array.isArray(first.lineItems) && first.lineItems.some((line: any) => !fixedCheckoutLine(line))) {
+        const session = await stripe.checkout.sessions.retrieve(first.checkoutSessionId, { expand: ['payment_intent'] });
+        const latest = (await ref.get()).data();
+        if (!ownsCheckout(latest, id, String(input.sessionId || '')) || latest.checkoutSessionId !== first.checkoutSessionId || checkoutFingerprint(latest) !== checkoutFingerprint(first))
+            conflict('checkout_changed');
+        assertOrderSession(id, latest, session);
+        const view = publicOrderCheckout(id, latest, session, new Map());
+        if (!view.canStartCheckout || !view.checkoutUrl)
+            conflict('checkout_not_payable');
+        return { orderId: id, sessionId: session.id, stripeMode: mode(latest), checkoutUrl: view.checkoutUrl, reused: true };
+    }
+    deps.parameters(id, first);
+    const session = await stripe.checkout.sessions.retrieve(first.checkoutSessionId, { expand: ['payment_intent'] });
     assertOrderSession(id, first, session);
     if (!first.checkoutTransition && session.ui_mode === 'embedded' && session.status === 'open') {
         const latest = (await ref.get()).data();

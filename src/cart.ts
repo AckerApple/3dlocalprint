@@ -1,6 +1,6 @@
 import { productDetailLink } from "./product-detail-link.js";
 import { checkoutItemTitle } from "./checkout-item-title.js";
-import { checkoutBlockReason } from "./order-checkout-link.js";
+import { checkoutBlockReason, openHostedOrderCheckout } from "./order-checkout-link.js";
 import { isNameBadgeProduct, validateBadgeName } from "./name-badges.js";
 import { loadProducts } from "./admin/shared/firebase.js";
 import { fetchApiWithFallback } from "./api-url.js";
@@ -254,6 +254,10 @@ const startCheckout = async (cart: CartItem[], productsById: Map<string, Product
   if (generation !== checkoutGeneration) return;
   const expectedMode=expectedSandbox()?"sandbox":"live";
   if(payload.stripeMode !== expectedMode)throw new Error("Checkout mode does not match this page. No payment form was opened.");
+  if (orderMode && typeof payload.checkoutUrl === "string" && payload.checkoutUrl) {
+    openHostedOrderCheckout(payload.checkoutUrl);
+    return;
+  }
   const clientSecret = String(payload?.clientSecret || "").trim();
   if (clientSecret) {
     cartState.embeddedCheckoutOpen = true;

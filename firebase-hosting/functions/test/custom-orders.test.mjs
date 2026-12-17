@@ -178,11 +178,47 @@ console.log('PASS: authenticated pending creation; trusted $5 price; required St
 
 // Existing-order embedded migration: fake Stripe/Firebase only; no live records or network.
 const checkoutService=mocks['./orderCheckoutService'];
-function checkoutFixture(){
- const orderId='custom_'+crypto.randomBytes(16).toString('hex');const sessionId='cs_test_'+crypto.randomBytes(20).toString('hex');
- const order={id:orderId,orderType:'custom_order',status:'checkout_created',stripeMode:'sandbox',checkoutSessionId:sessionId,checkoutUrl:'https://checkout.stripe.com/c/pay/synthetic',currency:'usd',amountSubtotal:2000,amountShipping:0,amountTax:0,amountTotal:2000,customerEmail:'',customerDetailsPending:true,lineItems:['Julia','Susana','Patricia','Kristen'].map(badgeName=>({productId:'badge',variationId:'',title:'Badge — '+badgeName,badgeName,quantity:1,unitAmount:500,currency:'usd'})),orderImage:{path:'order-images/private/keep'}};
- records.set('orders/'+orderId,order);sessions.set(sessionId,{id:sessionId,ui_mode:'hosted',url:'https://checkout.stripe.com/c/pay/synthetic',status:'open',payment_status:'unpaid',currency:'usd',amount_total:2000,livemode:false,client_reference_id:orderId,metadata:{orderId}});
- activeStripeLivemode=false;return {orderId,sessionId,input:{orderId,sessionId,termsAccepted:true},get order(){return records.get('orders/'+orderId);},get session(){return sessions.get(sessionId);}};
+function checkoutFixture(live=false){
+ const orderId='custom_'+crypto.randomBytes(16).toString('hex');const sessionId=(live?'cs_live_':'cs_test_')+crypto.randomBytes(20).toString('hex');
+ const order={id:orderId,orderType:'custom_order',status:'checkout_created',stripeMode:live?'live':'sandbox',checkoutSessionId:sessionId,checkoutUrl:'https://checkout.stripe.com/c/pay/synthetic',currency:'usd',amountSubtotal:2000,amountShipping:0,amountTax:0,amountTotal:2000,customerEmail:'',customerDetailsPending:true,lineItems:['Julia','Susana','Patricia','Kristen'].map(badgeName=>({productId:'badge',variationId:'',title:'Badge — '+badgeName,badgeName,quantity:1,unitAmount:500,currency:'usd'})),orderImage:{path:'order-images/private/keep'}};
+ records.set('orders/'+orderId,order);sessions.set(sessionId,{id:sessionId,ui_mode:'hosted',url:'https://checkout.stripe.com/c/pay/synthetic',status:'open',payment_status:'unpaid',currency:'usd',amount_total:2000,livemode:live,client_reference_id:orderId,metadata:{orderId}});
+ activeStripeLivemode=live;return {orderId,sessionId,input:{orderId,sessionId,termsAccepted:true},get order(){return records.get('orders/'+orderId);},get session(){return sessions.get(sessionId);}};
+}
+// Regular and mixed orders use the existing hosted session, preserving its tax policy.
+for (const mixed of [false,true]) {
+ const f=checkoutFixture(true), orderPath='orders/'+f.orderId;
+ const regular={productId:'ordinary',variationId:'',badgeName:'',title:'Ordinary',quantity:1,unitAmount:1500,currency:'usd'};
+ f.order.lineItems=mixed?[regular,f.order.lineItems[0]]:[{...regular,unitAmount:2000}];
+ f.session.automatic_tax={enabled:true};
+ const originalSession=clone(f.session), originalOrder=clone(f.order), count=created;
+ let r=await call(app.getOrderCheckout,{body:f.input});
+ assert.equal(r.code,200);assert.equal(r.data.order.canStartCheckout,true);assert.equal(r.data.order.lineItems.length,mixed?2:1);
+ r=await call(app.createCheckoutSession,{body:f.input});
+ assert.equal(r.code,200);assert.equal(r.data.checkoutUrl,f.session.url);assert.equal(r.data.stripeMode,'live');assert.equal(r.data.clientSecret,undefined);
+ assert.equal(created,count);assert.deepEqual(f.session,originalSession);assert.deepEqual(f.order,originalOrder);
+ r=await call(app.createCheckoutSession,{body:{...f.input,termsAccepted:false}});assert.equal(r.code,400);
+ r=await call(app.createCheckoutSession,{body:{...f.input,sessionId:'cs_live_'+'z'.repeat(25)}});assert.equal(r.code,404);
+ for (const change of [{status:'expired'},{status:'complete'},{payment_status:'paid'},
+  {payment_intent:{status:'processing'}},{payment_intent:{status:'succeeded'}},{payment_intent:{status:'requires_action'}},{payment_intent:{status:'requires_capture'}}]) {
+  Object.assign(f.session,change);
+  r=await call(app.getOrderCheckout,{body:f.input});assert.equal(r.code,200);assert.equal(r.data.order.canStartCheckout,false);assert.equal(r.data.order.checkoutUrl,'');
+  r=await call(app.createCheckoutSession,{body:f.input});assert.equal(r.code,409);
+  delete f.session.payment_intent;Object.assign(f.session,originalSession);
+ }
+ for (const change of [{livemode:false},{amount_total:100},{currency:'eur'},{client_reference_id:'wrong'},{url:'https://example.test/pay'}]) {
+  Object.assign(f.session,change);
+  r=await call(app.getOrderCheckout,{body:f.input});assert.equal(r.code,409);
+  r=await call(app.createCheckoutSession,{body:f.input});assert.equal(r.code,409);
+  Object.assign(f.session,originalSession);
+ }
+ for(const change of [{checkoutTransition:{kind:'edit'}},{paidAt:'2026-12-16T20:00:00Z'},{status:'closed'}]){
+  records.set(orderPath,{...clone(originalOrder),...change});
+  r=await call(app.getOrderCheckout,{body:f.input});assert.equal(r.code,200);assert.equal(r.data.order.canStartCheckout,false);
+  r=await call(app.createCheckoutSession,{body:f.input});assert.equal(r.code,409);
+ }
+ records.set(orderPath,originalOrder);
+ assert.equal(created,count,'hosted path never creates or replaces a session');
+ assert.deepEqual(f.session,originalSession);
 }
 let fixture=checkoutFixture();let beforeMigration=created;
 const migrated=await Promise.all([1,2].map(()=>call(app.createCheckoutSession,{body:fixture.input})));

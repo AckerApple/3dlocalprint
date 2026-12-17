@@ -11,6 +11,13 @@ export function orderCheckoutLink(order: {
     url.hash = new URLSearchParams({ checkout: order.checkoutSessionId! }).toString();
     return url.toString();
 }
+export function openHostedOrderCheckout(raw: string, navigate = (url: string) => window.location.assign(url)) {
+    const url = new URL(raw);
+    if (url.origin !== "https://checkout.stripe.com" || url.username || url.password)
+        throw new Error("Invalid hosted checkout destination.");
+    navigate(url.toString());
+}
+
 export function checkoutBlockReason(input: {
     loading: boolean;
     opening: boolean;

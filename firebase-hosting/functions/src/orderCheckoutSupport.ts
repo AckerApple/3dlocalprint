@@ -37,18 +37,27 @@ export function publicOrderCheckout(orderId: string, order: any, session: any, p
     if (!["live", "sandbox"].includes(mode) || session.id !== order.checkoutSessionId || session.livemode !== (mode === "live") || session.client_reference_id !== orderId || session.metadata?.orderId !== orderId)
         throw Error("order_checkout_mismatch");
     const storedStatus = String(order.status || "unknown");
-    const paymentStatus = session.payment_status === "paid" || order.paidAt || storedStatus === "paid" ? "paid" : session.status === "complete" ? "processing" : session.status === "expired" ? "expired" : "unpaid";
+    const intentStatus = typeof session.payment_intent === "object" ? session.payment_intent?.status : undefined;
+    const paymentStatus = session.payment_status === "paid" || order.paidAt || storedStatus === "paid" || intentStatus === "succeeded" ? "paid"
+        : session.status === "complete" || ["processing", "requires_capture"].includes(intentStatus) ? "processing"
+        : session.status === "expired" ? "expired" : session.payment_status === "unpaid" ? "unpaid" : "unknown";
     const canPay = storedStatus === "checkout_created" && paymentStatus === "unpaid" && session.status === "open";
     if (canPay && (session.amount_total !== total || session.currency !== currency))
         throw Error("order_checkout_mismatch");
-    const canStartCheckout = lines.every(fixedCheckoutLine) && storedStatus === "checkout_created" && !order.checkoutTransition && ["unpaid", "expired"].includes(paymentStatus);
+    const canContinueHosted = canPay && !order.checkoutTransition && (session.ui_mode == null || session.ui_mode === "hosted")
+        && (session.payment_intent == null || ["requires_payment_method", "requires_confirmation"].includes(intentStatus));
     let checkoutUrl = "";
-    if (canPay && session.ui_mode !== "embedded") {
+    if (canContinueHosted) {
         const url = new URL(String(session.url || ""));
-        if (url.origin !== "https://checkout.stripe.com")
+        if (url.origin !== "https://checkout.stripe.com" || url.username || url.password)
             throw Error("order_checkout_mismatch");
         checkoutUrl = url.toString();
     }
+    // Non-fixed items keep their existing Stripe-hosted tax/pricing policy. Only
+    // fixed orders may migrate to the embedded, tax-inclusive session.
+    const canStartCheckout = lines.every(fixedCheckoutLine)
+        ? storedStatus === "checkout_created" && !order.checkoutTransition && ["unpaid", "expired"].includes(paymentStatus)
+        : Boolean(checkoutUrl);
     return { id: orderId, customerReference: String(order.customerReference || ""), status: storedStatus, paymentStatus, canPay, canStartCheckout, checkoutUrl, stripeMode: mode, livemode: mode === "live", currency, amountSubtotal: subtotal, amountShipping: shipping, amountTax: Number(order.amountTax || 0), amountTotal: total,
         lineItems: lines.map((x: any) => ({ productId: String(x.productId || ""), variationId: String(x.variationId || ""), title: String(x.title || ""), badgeName: String(x.badgeName || ""), quantity: x.quantity, unitAmount: x.unitAmount, currency, imageUrl: publicProductImage(products.get(x.productId)) })) };
 }

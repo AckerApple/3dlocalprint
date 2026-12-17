@@ -4972,7 +4972,7 @@ export const getOrderCheckout = onRequest({region:"us-central1",secrets:[STRIPE_
     const snapshot=await getAdminDb().collection("orders").doc(orderId).get();const order=snapshot.data();
     if(!snapshot.exists||!ownsCheckout(order,orderId,sessionId)){response.status(404).json({error:"Order checkout not found."});return;}
     const mode=order!.stripeMode === "live"?"live":"sandbox";
-    const stripe=getStripeClientForMode(mode);const session=await stripe.checkout.sessions.retrieve(order!.checkoutSessionId);
+    const stripe=getStripeClientForMode(mode);const session=await stripe.checkout.sessions.retrieve(order!.checkoutSessionId,{expand:["payment_intent"]});
     const catalog=(await getAdminDb().collection("products").doc("list").get()).data();
     const products=new Map((Array.isArray(catalog?.items)?catalog.items:[]).map((product:any)=>[String(product.id),product]));
     response.json({order:publicOrderCheckout(orderId,order,session,products)});
